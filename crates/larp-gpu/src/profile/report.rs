@@ -138,9 +138,9 @@ impl Session {
         let folder = private_folder(root).map_err(|e| io::Error::new(e.kind(), format!("opening the benchmark profile: {e}")))?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let name = format!("{stamp}-{}-{}", std::process::id(), self.id);
-        let staging = folder.join(format!("{name}.partial"));
-        fs::create_dir(&staging)?;
-        let output = |name| File::create(staging.join(name)).map(BufWriter::new);
+        let session = folder.join(name);
+        fs::create_dir(&session)?;
+        let output = |name| File::create(session.join(name)).map(BufWriter::new);
 
         let mut file = output("frames.csv")?;
         writeln!(file, "rendered_sequence,elapsed_seconds,frame_time_ms")?;
@@ -269,7 +269,9 @@ impl Session {
         self.analyze(&mut reasons, &stats, counts.lost == 0 && self.discarded_frames == 0)?;
         reasons.flush()?;
         drop((file, passes, hotspots, cpu, memory, header, reasons));
-        publish(&staging, &folder.join(name))
+        // Publish the completed session by creating a marker. Directory
+        // renames can be denied on Windows even in a writable profile.
+        File::create_new(session.join("COMPLETE")).map(drop)
     }
 
     fn analyze(&self, out: &mut impl Write, stats: &FrameStats, frames_complete: bool) -> io::Result<()> {
@@ -404,20 +406,6 @@ fn private_folder(root: &Path) -> io::Result<PathBuf> {
     }
     fs::create_dir_all(&target)?;
     Ok(target)
-}
-
-fn publish(staging: &Path, output: &Path) -> io::Result<()> {
-    for _ in 0..8 {
-        match fs::rename(staging, output) {
-            Ok(()) => return Ok(()),
-            // A scanner can briefly hold a newly written file on Windows.
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    fs::rename(staging, output).map_err(|e| io::Error::new(e.kind(), format!("publishing the benchmark: {e}")))
 }
 
 fn optional(n: Option<u64>, missing: &str) -> String {
@@ -575,6 +563,7 @@ mod tests {
         assert!(summary.contains("\"copy\": null"));
         assert_eq!(fs::read_to_string(folder.join("frames.csv")).unwrap().trim(),
             "rendered_sequence,elapsed_seconds,frame_time_ms");
+        assert!(folder.join("COMPLETE").is_file());
         assert!(folder.join("bottlenecks.json").is_file());
         assert!(folder.join("shader-hotspots.csv").is_file());
         fs::remove_dir_all(temp).unwrap();

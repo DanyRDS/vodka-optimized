@@ -30,7 +30,7 @@ GPU marks group adjacent activity by kind or pipeline. A timed interval can incl
 
 ## Report files
 
-The schema version is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. A temporary `.partial` directory is published by rename after all files have been flushed and closed. A forcibly terminated process can leave no report or an incomplete temporary directory.
+The schema version is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. The exporter creates a `COMPLETE` marker after it flushes and closes all report files. Ignore any session without that marker. A forcibly terminated process can leave an incomplete directory.
 
 | File | Contents |
 | --- | --- |
