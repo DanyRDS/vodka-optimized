@@ -481,6 +481,14 @@ try {
         foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
         $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
+        foreach ($name in $shaderFiles.Keys) {
+            $relative = "shader-replace/$name"
+            $stream = $entries[$relative].Open()
+            try { $archivedHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }
+            finally { $stream.Dispose() }
+            $builtHash = (Get-FileHash -LiteralPath $shaderFiles[$name].FullName -Algorithm SHA256).Hash
+            if ($archivedHash -cne $builtHash) { throw "Shader package contents differ from the build: $relative" }
+        }
         foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
             $memory = New-Object IO.MemoryStream
             $stream = $entries[$name].Open()

@@ -5,7 +5,8 @@
 Runs the local runtime and launcher checks without packaging or launching the game.
 .DESCRIPTION
 Runtime and Full check v0.7.2 cache compatibility after the CLI build. Source
-checks always run. Use the release DXC for the 182-file shader comparison.
+checks always run. The default check validates the 182-file inventory and nonempty contents.
+Set VODKA_VERIFY_V072_SHADER_HASHES=1 with the historical release DXC to compare published hashes.
 VODKA_SHADER_REPLACE_DIR selects a staged package instead of the default paths.
 .PARAMETER Scope
 Runtime runs the core library and CLI tests. Launcher builds the UI and tests
@@ -55,7 +56,7 @@ try {
         if ($env:VODKA_SHADER_REPLACE_DIR -or (Test-Path -LiteralPath 'target\shader-replace')) {
             Invoke-Check $cargo $compat
         } else {
-            Write-Host 'No target/shader-replace directory. Skipping build tree hashes.'
+            Write-Host 'No target/shader-replace directory. Skipping the build tree inventory.'
             Invoke-Check $cargo ($compat + @('--', '--skip', 'shipped_replacements'))
         }
 

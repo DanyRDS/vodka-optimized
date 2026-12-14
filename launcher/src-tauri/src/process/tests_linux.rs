@@ -219,8 +219,13 @@ fn native_argv_environment_checks_and_fallback() {
 #[test]
 fn migration_is_explicit_once_and_preserves_the_source() {
     isolated(fake_package, |root| {
-        let base = root.join(".config/vodka");
+        let original = root.join(".config/vodka");
+        fs::create_dir_all(&original).unwrap();
+        fs::write(original.join("launcher.json"), "original").unwrap();
+
+        let base = root.join(".config/vodka-optimized");
         fs::create_dir_all(&base).unwrap();
+        assert!(platform::prior(&base).unwrap().is_none());
         let legacy = base.join("launcher.json");
         fs::write(&legacy, "bad").unwrap();
         assert!(platform::prior(&base).is_err());
@@ -234,14 +239,15 @@ fn migration_is_explicit_once_and_preserves_the_source() {
         let c = platform::accept(&base, true).unwrap();
         assert_eq!(c.paths.game_dir, root.join("日本 '$ test/game"));
         assert_eq!(c.launch.prepare_mode, "fast");
-        assert_eq!(c.paths.cache_dir, root.join("cache"));
+        assert_eq!(c.paths.cache_dir, root.join(".cache/vodka-optimized"));
         assert_eq!(fs::read_to_string(&legacy).unwrap(), old);
         assert!(platform::accept(&base, true).is_err());
         assert_eq!(Config::load(&base).unwrap(), c);
         let raw = Config::read_saved(&base).unwrap().unwrap();
         assert!(raw.paths.data_dir.as_os_str().is_empty());
         assert!(raw.linux.automatic.is_empty());
-        assert_eq!(raw.paths.cache_dir, root.join("cache"));
+        assert!(raw.paths.cache_dir.as_os_str().is_empty());
+        assert_eq!(fs::read_to_string(original.join("launcher.json")).unwrap(), "original");
         let mut chosen = c;
         chosen.paths.data_dir = root.join("custom-data");
         chosen.save(&base).unwrap();

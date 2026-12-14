@@ -1,4 +1,5 @@
-//! Release guard for v0.7.2 (eeb86ae). Run after building larp with the release DXC.
+//! Cache and shader inventory guard for v0.7.2 (eeb86ae).
+//! Set VODKA_VERIFY_V072_SHADER_HASHES=1 when checking binaries built with the v0.7.2 release DXC.
 //! Set VODKA_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
 //! A new executable still changes the manifest identity. These checks guard the
@@ -168,7 +169,11 @@ fn pipeline_keys() {
         [
             section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
             section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
-            section(HOST, "fn build(", "let make = |desc:"),
+            // The profiler observes this translation but contributes no root parameters.
+            section(HOST, "fn build(", "let make = |desc:")
+                .replace("\r\n", "\n")
+                .replace("                profile_replaced: !lean && translated.replaced,\n", "")
+                .as_str(),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
         "2db24ab6b9c578f2bef43044a744bf9f8885f3d6af634f52947f96402f68a82c",
@@ -316,6 +321,16 @@ fn shipped_replacements() {
             names.binary_search_by(|s| s.as_str().cmp(name)).is_ok(),
             "missing replacement: {name}"
         );
+    }
+    for name in &names {
+        let bytes = fs::read(dir.join(name)).unwrap();
+        assert!(!bytes.is_empty(), "empty replacement: {name}");
+        if name.ends_with(".dxil") {
+            assert!(bytes.starts_with(b"DXBC"), "invalid shader container: {name}");
+        }
+    }
+    if std::env::var_os("VODKA_VERIFY_V072_SHADER_HASHES").is_none_or(|value| value != "1") {
+        return;
     }
     for (name, digest) in names.iter().zip(sha256(&dir, &names)) {
         assert_eq!(

@@ -7,3 +7,5 @@
 5. To roll back, close 0.7.3, reopen the complete 0.7.1 package and restore the Optimized profile backup if needed. Keep copies of any new saves before restoring it.
 
 The profiler still defaults to OFF. For A/B tests, use the same settings and save, warm both caches, record equivalent routes and keep Frame Generation off for rendered FPS comparisons. Verify 4× Frame Generation separately on compatible hardware. Check direct/compute timestamp coverage and pipeline hotspot identity on a 0.7.3 capture.
+
+The Windows packager compares the archived shader files and sidecars to the build outputs with SHA-256. The cache compatibility check also pins the cache formats, key inputs, replacement sources and exact shader inventory. To compare against the historical v0.7.2 binary digests, set `VODKA_VERIFY_V072_SHADER_HASHES=1` and supply binaries built with the historical release DXC. Toolchain differences can change DXIL digests.
