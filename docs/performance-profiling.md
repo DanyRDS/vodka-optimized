@@ -84,3 +84,9 @@ The flag fields retain their types. Requested values come from the environment; 
 The Windows CI lock probe runs the actual ADVANCED recording-selection path with one and four producers. It reports elapsed nanoseconds per synthetic list alongside a control loop, with no timing threshold. It covers the active-session lookup, reference count, session accounting lock and sampler. Selection runs at the first mark of each eligible recording. Later draw/dispatch marks reuse that selection and the existing per-list lock. The separate heap pool is used for sampled recordings and recycling. The probe does not exercise D3D12 query overhead or measure game FPS.
 
 For the hardware pass, use the same scene and seed for successive captures and confirm that F9 and report files agree. Exercise a short session stopped manually, back-to-back captures, and a busy scene with rapid pipeline changes. Compare the documented OFF, STANDARD and ADVANCED runs with Frame Generation off and inspect lost samples and coverage alongside timings.
+
+### Settings added for 0.7.3
+
+The v2 report adds the requested DLSS INT8 mode and FG override. A successfully loaded INT8 proxy reports its SR and RR modes and configured FG switch in `effective_settings.dlss_int8_proxy`. Actual FG status and multiplier come from the existing runtime probes.
+
+Requested and effective values are also recorded for the bundle, array-view, depth/twin and padded-resource switches. An effective flag remains null until the associated path reads it. This reports the active switch value, independently of whether a particular draw can use that path.

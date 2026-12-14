@@ -1451,14 +1451,11 @@ mod tests {
         assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
     }
 
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
     #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+    fn upstream_release_sources_are_unavailable() {
+        for source in [Source::GitHub, Source::Mirror] {
+            let error = check_source(source).unwrap_err();
+            assert!(format!("{error:#}").contains("In-app updates are disabled"));
+        }
     }
 }

@@ -428,7 +428,7 @@ pub(crate) fn mfg_unlocker_loaded() -> bool {
         && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
 }
 
-fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
+pub(crate) fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
     let modes = match value.trim().to_ascii_lowercase().as_str() {
         "off" => return Ok(None),
         "auto-precision" | "auto-int8" => ("Auto-INT8", "Mixed"),
@@ -473,6 +473,12 @@ fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool) -> String {
     )
 }
 
+static LOADED_INT8: std::sync::OnceLock<(&'static str, &'static str, bool)> = std::sync::OnceLock::new();
+
+pub(crate) fn profile_int8() -> Option<(&'static str, &'static str, bool)> {
+    LOADED_INT8.get().copied()
+}
+
 /// The INT8 interposer must be loaded before Streamline or NGX initializes.
 pub(crate) fn load_dlss_int8() {
     static LOAD: std::sync::Once = std::sync::Once::new();
@@ -507,7 +513,8 @@ pub(crate) fn load_dlss_int8() {
             return;
         }
         let ini = dir.join("dlssg_sm86.ini");
-        if let Err(error) = std::fs::write(&ini, dlss_int8_ini(sr_mode, rr_mode, dlss_int8_fg())) {
+        let frame_generation = dlss_int8_fg();
+        if let Err(error) = std::fs::write(&ini, dlss_int8_ini(sr_mode, rr_mode, frame_generation)) {
             tracing::warn!(path = %ini.display(), %error, "DLSS INT8: could not write the runtime configuration");
             return;
         }
@@ -518,7 +525,8 @@ pub(crate) fn load_dlss_int8() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %dll.display(), %error, "DLSS INT8: could not load the DLL");
         } else {
-            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = dlss_int8_fg(), "DLSS INT8: DLL loaded");
+            let _ = LOADED_INT8.set((sr_mode, rr_mode, frame_generation));
+            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation, "DLSS INT8: DLL loaded");
         }
     });
 }

@@ -245,7 +245,7 @@ impl Session {
         };
         writeln!(header, "  \"gpu_driver_version\": {}, \"gpu_driver_version_source\": {},",
             string_or_null(driver.as_deref()), string_or_null(driver.as_ref().map(|_| "dxgi_umd")))?;
-        writeln!(header, "  \"requested_settings\": {{\"frame_generation\": {}, \"vsync\": {}, \"fps_cap\": {}, \"upscaler\": {}, \"upscaler_scale\": {}, \"dlss_preset\": {}, \"ray_reconstruction\": {}, \"rr_preset\": {}, \"rt\": {}, \"performance_flags\": {}}},",
+        writeln!(header, "  \"requested_settings\": {{\"frame_generation\": {}, \"vsync\": {}, \"fps_cap\": {}, \"upscaler\": {}, \"upscaler_scale\": {}, \"dlss_preset\": {}, \"ray_reconstruction\": {}, \"rr_preset\": {}, \"rt\": {}, \"dlss_int8\": {}, \"dlss_int8_frame_generation\": {}, \"performance_flags\": {}}},",
             requested("LARP_FRAME_GENERATION", &["off", "auto", "2x", "3x", "4x"]),
             requested("LARP_VSYNC", &["0", "1", "on", "off", "true", "false"]), rate_requested(),
             requested("LARP_UPSCALER", &["auto", "native", "dlss", "fsr", "xess", "off"]),
@@ -254,6 +254,8 @@ impl Session {
             requested("LARP_RR", &["0", "1", "on", "off", "true", "false"]),
             preset_requested("LARP_RR_PRESET"),
             requested("LARP_RT", &["hardware", "off"]),
+            dlss_int8_requested(),
+            requested("LARP_DLSS_INT8_FG", &["0", "1"]),
             flags_json(requested_flags()))?;
         let first = self.windows.first().map(|(_, m)| &m.effective);
         let last = self.windows.last().map(|(_, m)| &m.effective);
@@ -488,6 +490,7 @@ fn csv(text: &str) -> String {
 pub(super) struct Effective {
     upscaler: Option<(&'static str, f32, Option<u32>)>,
     rr: Option<bool>,
+    int8_proxy: Option<(&'static str, &'static str, bool)>,
     fg: Option<(&'static str, Option<u32>)>,
     rt: Option<&'static str>,
     interval_us: Option<u64>,
@@ -505,6 +508,7 @@ impl Effective {
         let rr = crate::rr::profile_taken();
         Self {
             upscaler: crate::dlss::profile_taken(), rr, fg, rt: crate::rt::profile_mode(),
+            int8_proxy: crate::streamline::profile_int8(),
             interval_us: crate::frame::profile_interval_us(), sync_interval,
             flags: effective_flags(),
         }
@@ -517,12 +521,24 @@ impl Effective {
         let (fg, multiplier) = self.fg.unzip();
         let rr_preset = self.rr.filter(|on| *on).map(|_| u64::from(crate::rr::preset()));
         let hz = self.interval_us.filter(|&interval| interval > 0).map(|interval| 1_000_000.0 / interval as f64);
-        format!("{{\"upscaler\":{},\"render_scale\":{},\"dlss_configured_preset\":{},\"ray_reconstruction_last_evaluation\":{},\"rr_configured_preset\":{},\"frame_generation\":{},\"fg_multiplier\":{},\"rt\":{},\"fps_cap_hz\":{},\"frame_interval_us\":{},\"present_sync_interval\":{},\"performance_flags\":{}}}",
+        let int8 = self.int8_proxy.map_or_else(|| "null".to_owned(), |(sr, rr, fg)| {
+            format!("{{\"sr_mode\":{},\"rr_mode\":{},\"frame_generation_configured\":{fg}}}", json(sr), json(rr))
+        });
+        format!("{{\"upscaler\":{},\"render_scale\":{},\"dlss_configured_preset\":{},\"ray_reconstruction_last_evaluation\":{},\"rr_configured_preset\":{},\"frame_generation\":{},\"fg_multiplier\":{},\"rt\":{},\"fps_cap_hz\":{},\"frame_interval_us\":{},\"present_sync_interval\":{},\"dlss_int8_proxy\":{},\"performance_flags\":{}}}",
             string_or_null(upscaler), float(scale, "null"), optional(preset, "null"),
             bool_or_null(self.rr), optional(rr_preset, "null"), string_or_null(fg),
             optional(multiplier.flatten().map(u64::from), "null"), string_or_null(self.rt),
             float(hz, "null"), optional(self.interval_us, "null"), optional(self.sync_interval.map(u64::from), "null"),
-            flags_json(self.flags.iter().copied()))
+            int8, flags_json(self.flags.iter().copied()))
+    }
+}
+
+fn dlss_int8_requested() -> String {
+    let Some(value) = std::env::var("LARP_DLSS_INT8").ok() else { return "null".into() };
+    match crate::streamline::dlss_int8_modes(&value) {
+        Ok(None) => json("off"),
+        Ok(Some((mode, _))) => json(mode),
+        Err(()) => "null".into(),
     }
 }
 

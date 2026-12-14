@@ -54,7 +54,7 @@ impl Environment {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(default)))
     }
-    pub(super) fn data(&self) -> Result<PathBuf> {
+    pub(crate) fn data(&self) -> Result<PathBuf> {
         Ok(self.xdg("XDG_DATA_HOME", ".local/share")?.join("vodka-optimized"))
     }
     pub(super) fn expand(&self, p: &Path) -> Result<PathBuf> {

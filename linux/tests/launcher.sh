@@ -44,6 +44,7 @@ printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
 printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
+printf '%s\n' "${LARP_OPTIMIZED_PROFILE_ROOT:-}" > "$RECORD.profile"
 exit "${STATUS:-0}"
 STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
@@ -202,6 +203,13 @@ touch "$literal/game_scarlett_master.exe"
 bash "$run" --prepare full "$literal"
 check_prepare "$package" "$literal" full
 [[ ! -e $scratch/injected && ! -e $LARP_LINUX_DATA/injected ]]
+
+# Reports use the owned XDG profile even with custom data and cache paths.
+LARP_PROFILE=off LARP_OPTIMIZED_PROFILE_ROOT=/wrong bash "$run" "$game"
+grep -Fxq '' "$RECORD.profile"
+report_dir="$scratch/config/vodka-optimized"
+XDG_CONFIG_HOME="$scratch/config" LARP_PROFILE=standard bash "$run" "$game"
+grep -Fxq "Z:${report_dir//\//\\}" "$RECORD.profile"
 
 # Proton can lose stderr. Keep the host path visible and pass a Windows path to the CLI.
 bash "$run" --config 2> "$scratch/notice"
