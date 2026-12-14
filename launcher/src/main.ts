@@ -231,12 +231,12 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
-    } else if (target.hasAttribute('data-profile-mode')) {
+    } else if (target.dataset.profileMode) {
       const value = target.value
       if (value === 'off' || value === 'standard' || value === 'advanced') {
         setLaunchOptionValue('profileMode', value)
       }
-    } else if (target.hasAttribute('data-profile-seconds')) {
+    } else if (target.dataset.profileSeconds) {
       const value = Number(target.value)
       if (value === 30 || value === 60 || value === 120 || value === 300) {
         setLaunchOptionValue('profileSeconds', value)

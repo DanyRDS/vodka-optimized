@@ -587,7 +587,11 @@ fn boolean_flags() -> impl Iterator<Item = (&'static str, Option<bool>)> {
 fn requested_flags() -> impl Iterator<Item = (&'static str, Flag)> {
     boolean_flags().map(|(key, _)| {
         let value = std::env::var(key).ok();
-        (key, Flag::Bool(value.map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))))
+        (key, Flag::Bool(value.map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "0" | "off")
+                && !(v == "false" && !crate::perf_flags::profile_flags().iter().any(|&(name, _)| name == key))
+        })))
     }).chain(EXTRA_FLAGS.into_iter().map(|key| {
         (key, requested_extra_flag(key, std::env::var(key).ok().as_deref()))
     }))

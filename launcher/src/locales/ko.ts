@@ -1,6 +1,10 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Performance profiler": "성능 프로파일러",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "게임에서 Ctrl+Shift+F11을 눌러 기록을 시작하거나 중지하세요. F9로 상태를 확인할 수 있습니다.",
+  "Benchmark duration": "벤치마크 시간",
+  "Open benchmark reports": "벤치마크 보고서 열기",
   "Apply FSR preset": "FSR 프리셋 적용",
   "Check setup again after changing the runner or paths.": "호환성 계층이나 경로를 변경한 후 설정을 다시 확인하세요.",
   "Check the runner in System before playing.": "플레이하기 전에 시스템에서 호환성 계층을 확인하세요.",

@@ -1,4 +1,8 @@
 export default {
+  "Performance profiler": "Profilatore delle prestazioni",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "Premi Ctrl+Maiusc+F11 nel gioco per avviare o interrompere la registrazione. F9 ne mostra lo stato.",
+  "Benchmark duration": "Durata del benchmark",
+  "Open benchmark reports": "Apri i rapporti del benchmark",
   "Apply FSR preset": "Applica il profilo FSR",
   "Check setup again after changing the runner or paths.": "Verifica di nuovo la configurazione dopo aver cambiato il livello di compatibilità o i percorsi.",
   "Check the runner in System before playing.": "Controlla il livello di compatibilità in Sistema prima di giocare.",

@@ -1,5 +1,9 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Performance profiler": "Профилировщик производительности",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "Нажмите Ctrl+Shift+F11 в игре, чтобы начать или остановить запись. F9 показывает её состояние.",
+  "Benchmark duration": "Длительность теста",
+  "Open benchmark reports": "Открыть отчёты тестов",
   "Apply FSR preset": "Применить профиль FSR",
   "Check setup again after changing the runner or paths.": "Проверьте конфигурацию снова после смены слоя совместимости или путей.",
   "Check the runner in System before playing.": "Проверьте слой совместимости в разделе «Система» перед игрой.",

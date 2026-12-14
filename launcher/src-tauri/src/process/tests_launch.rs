@@ -309,7 +309,7 @@ fn play_falls_back_only_for_missing_saved_bindings() {
             .and_then(|(_, v)| v.map(PathBuf::from))
             .unwrap()
     };
-    let default = game.join("bindings.ini");
+    let default = config.paths.data_dir.join("bindings.ini");
     assert_eq!(selected(&config), default);
     assert!(default.is_file() && !config.paths.bindings.exists());
     fs::write(&default, b"existing custom bindings").unwrap();
@@ -371,10 +371,11 @@ fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
     assert!(!in_game.exists());
     assert_eq!(fs::read(&in_data).unwrap(), b"edited bindings");
 
-    // A file in the game folder comes first for both.
+    // An original VODKA bindings file remains untouched.
     fs::write(&in_game, b"custom bindings").unwrap();
-    assert_eq!(play(), in_game);
-    assert_eq!(tab(), in_game);
+    assert_eq!(play(), in_data);
+    assert_eq!(tab(), in_data);
+    assert_eq!(fs::read(&in_game).unwrap(), b"custom bindings");
 }
 
 #[test]

@@ -243,9 +243,9 @@ mapfile -d '' -t paths < <(bash "$setup" --print-layout)
 [[ ${paths[0]} == "$package/vodka.exe" && ${paths[1]} == "$package/shader-replace" ]]
 env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u WINEPREFIX XDG_DATA_HOME=bad XDG_CACHE_HOME=bad \
     bash "$setup" --check > "$scratch/xdg"
-grep -Fxq "Saves: $HOME/.local/share/vodka/data" "$scratch/xdg"
-grep -Fxq "Cache: $HOME/.cache/vodka" "$scratch/xdg"
-[[ ! -e $HOME/.cache/vodka && ! -e $HOME/.local/share/vodka ]]
+grep -Fxq "Saves: $HOME/.local/share/vodka-optimized/data" "$scratch/xdg"
+grep -Fxq "Cache: $HOME/.cache/vodka-optimized" "$scratch/xdg"
+[[ ! -e $HOME/.cache/vodka-optimized && ! -e $HOME/.local/share/vodka-optimized ]]
 for mode in prepare-shaders translate; do
     LARP_GAME_DIR=/wrong bash "$run" "--$mode" "$scratch/Title %1" -- --pipelines
     mapfile -d '' -t args < "$RECORD"

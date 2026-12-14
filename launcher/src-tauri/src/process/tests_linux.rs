@@ -85,8 +85,8 @@ fn native_argv_environment_checks_and_fallback() {
         let base = root.join(".config/vodka");
         let mut c = Config::initial(&base);
         assert_eq!(c.paths.larp_exe, root.join("install/vodka.exe"));
-        assert_eq!(c.paths.data_dir, root.join(".local/share/vodka/data"));
-        assert_eq!(c.paths.cache_dir, root.join(".cache/vodka"));
+        assert_eq!(c.paths.data_dir, root.join(".local/share/vodka-optimized/data"));
+        assert_eq!(c.paths.cache_dir, root.join(".cache/vodka-optimized"));
         c.paths.game_dir = root.join("日本 '$ test");
         c.linux.wine_prefix = root.join("wine");
         c.linux

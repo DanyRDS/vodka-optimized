@@ -1,5 +1,9 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Performance profiler": "性能分析器",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "在游戏中按 Ctrl+Shift+F11 开始或停止记录。按 F9 查看状态。",
+  "Benchmark duration": "基准测试时长",
+  "Open benchmark reports": "打开基准测试报告",
   "Apply FSR preset": "应用 FSR 预设",
   "Check setup again after changing the runner or paths.": "更改兼容层或路径后请重新检查配置。",
   "Check the runner in System before playing.": "开始游戏前请在“系统”中检查兼容层。",

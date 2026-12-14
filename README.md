@@ -1,6 +1,6 @@
 # VODKA Optimized
 
-VODKA Optimized is a performance-focused fork of VODKA 0.7.1.
+VODKA Optimized is a performance-focused fork of VODKA 0.7.3. See [upgrading from 0.7.1](docs/updating-to-0.7.3.md).
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

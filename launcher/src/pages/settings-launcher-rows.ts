@@ -2,9 +2,9 @@ import { createDesktopShortcut, removeDesktopShortcut, type CreateShortcutResult
 import { flashSaved, setNotice } from '../feedback'
 import { t } from '../i18n'
 import { saveConfig } from '../persistence'
-import { el, esc, tx } from '../render'
+import { el, tx } from '../render'
 import { state } from '../state'
-import { renderSwitch } from '../ui'
+import { esc, renderSwitch } from '../ui'
 import { views } from '../views'
 
 let savingWindowState: boolean | undefined
@@ -19,8 +19,8 @@ export function renderLauncherRows(): string {
     <div class="setting-row">
       <div class="setting-info">
         <span class="setting-label">VODKA Optimized</span>
-        <p class="setting-desc">Upstream <bdi>v${esc(boot.appVersion)}</bdi> · Build ID <bdi>${esc(boot.buildId)}</bdi></p>
-        ${boot.commitSha ? `<p class="setting-desc">SHA <bdi>${esc(boot.commitSha)}</bdi></p>` : ''}
+        <p class="setting-desc">Upstream <bdi>v${esc(boot?.appVersion ?? "")}</bdi> · Build ID <bdi>${esc(boot?.buildId ?? "")}</bdi></p>
+        ${boot?.commitSha ? `<p class="setting-desc">SHA <bdi>${esc(boot.commitSha)}</bdi></p>` : ''}
       </div>
     </div>
     <div class="setting-row">
@@ -29,11 +29,11 @@ export function renderLauncherRows(): string {
         <p class="setting-desc">${tx('Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.')}</p>
       </div>
       <div class="setting-control-cell">
-        <select id="profiler-mode" class="select-native" data-profile-mode>
-          ${(['off', 'standard', 'advanced'] as const).map(mode => `<option value="${mode}"${(config.launch.profileMode ?? 'off') === mode ? ' selected' : ''}>${mode.toUpperCase()}</option>`).join('')}
+        <select id="profiler-mode" class="select-native" data-profile-mode="1">
+          ${(['off', 'standard', 'advanced'] as const).map(mode => `<option value="${mode}"${(config.launch?.profileMode ?? 'off') === mode ? ' selected' : ''}>${mode.toUpperCase()}</option>`).join('')}
         </select>
-        <select class="select-native" data-profile-seconds aria-label="${tx('Benchmark duration')}">
-          ${[30, 60, 120, 300].map(seconds => `<option value="${seconds}"${(config.launch.profileSeconds ?? 60) === seconds ? ' selected' : ''}>${seconds} s</option>`).join('')}
+        <select class="select-native" data-profile-seconds="1" aria-label="${tx('Benchmark duration')}">
+          ${[30, 60, 120, 300].map(seconds => `<option value="${seconds}"${(config.launch?.profileSeconds ?? 60) === seconds ? ' selected' : ''}>${seconds} s</option>`).join('')}
         </select>
         <button type="button" class="btn sm" data-action="open-benchmarks">${tx('Open benchmark reports')}</button>
       </div>

@@ -129,7 +129,7 @@ impl Runner {
             let changes = ctx.settings_changes(&config, changes);
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let logs = crate::config::private_target(base, Path::new("logs"))?;
+        let logs = crate::config::private_target(&base, Path::new("logs"))?;
         fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
             .create(true)

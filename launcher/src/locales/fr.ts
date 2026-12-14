@@ -1,6 +1,10 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Performance profiler": "Profileur de performances",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "Dans le jeu, appuyez sur Ctrl+Maj+F11 pour démarrer ou arrêter l’enregistrement. F9 affiche son état.",
+  "Benchmark duration": "Durée du benchmark",
+  "Open benchmark reports": "Ouvrir les rapports de benchmark",
   "Apply FSR preset": "Appliquer le préréglage FSR",
   "Check setup again after changing the runner or paths.": "Vérifiez de nouveau la configuration après avoir changé la couche de compatibilité ou les chemins.",
   "Check the runner in System before playing.": "Vérifiez la couche de compatibilité dans Système avant de jouer.",

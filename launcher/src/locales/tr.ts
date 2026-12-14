@@ -1,4 +1,8 @@
 export default {
+  "Performance profiler": "Performans profilleyicisi",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "Kaydı başlatmak veya durdurmak için oyunda Ctrl+Shift+F11 tuşlarına basın. F9 durumu gösterir.",
+  "Benchmark duration": "Test süresi",
+  "Open benchmark reports": "Test raporlarını aç",
   "Apply FSR preset": "FSR ön ayarını uygula",
   "Check setup again after changing the runner or paths.": "Uyumluluk katmanını veya yolları değiştirdikten sonra kurulumu yeniden kontrol edin.",
   "Check the runner in System before playing.": "Oynamadan önce Sistem sekmesinden uyumluluk katmanını kontrol edin.",

@@ -262,12 +262,19 @@ pub(super) fn build(
         if let Some(bindings) = bindings_file {
             child.env("LARP_MNK_BINDINGS", bindings);
         }
-        let profile_mode = ctx.inherited("LARP_PROFILE")
-            .map(|value| value.to_os_string())
-            .unwrap_or_else(|| launch.profile_mode.as_str().into());
-        let profile_seconds = ctx.inherited("LARP_PROFILE_SECONDS")
-            .map(|value| value.to_os_string())
-            .unwrap_or_else(|| launch.profile_seconds.to_string().into());
+        let inherited_profile = |key| {
+            #[cfg(windows)]
+            let value = std::env::var(key).ok();
+            #[cfg(target_os = "linux")]
+            let value = ctx.inherited(key).and_then(|value| value.to_str()).map(str::to_owned);
+            value
+        };
+        let profile_mode = inherited_profile("LARP_PROFILE")
+            .filter(|value| matches!(value.to_ascii_lowercase().as_str(), "off" | "standard" | "advanced"))
+            .unwrap_or_else(|| launch.profile_mode.clone());
+        let profile_seconds = inherited_profile("LARP_PROFILE_SECONDS")
+            .filter(|value| value.parse::<u64>().is_ok())
+            .unwrap_or_else(|| launch.profile_seconds.to_string());
         child.env("LARP_PROFILE", profile_mode).env("LARP_PROFILE_SECONDS", profile_seconds);
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }

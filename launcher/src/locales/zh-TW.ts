@@ -1,6 +1,10 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Performance profiler": "效能分析器",
+  "Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.": "在遊戲中按 Ctrl+Shift+F11 開始或停止記錄。按 F9 查看狀態。",
+  "Benchmark duration": "效能測試時間",
+  "Open benchmark reports": "開啟效能測試報告",
   "Apply FSR preset": "套用 FSR 預設",
   "Check setup again after changing the runner or paths.": "變更相容層或路徑後請重新檢查設定。",
   "Check the runner in System before playing.": "開始遊戲前請在「系統」中檢查相容層。",

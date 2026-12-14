@@ -64,9 +64,11 @@ fn play() -> Env {
     env.extend([
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
         ("LARP_LAZY_PIPELINES", "0"),
-        ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
+        ("LARP_MNK_BINDINGS", "@/profile/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
         ("LARP_PERF_OVERLAY", "0"),
+        ("LARP_PROFILE", "off"),
+        ("LARP_PROFILE_SECONDS", "60"),
         ("LARP_SUBRENDER_WORKERS", "8"),
     ]);
     env
@@ -123,7 +125,8 @@ fn default_play_command() {
         ],
         play(),
     );
-    assert!(config.paths.game_dir.join("bindings.ini").is_file());
+    assert!(config.paths.data_dir.join("bindings.ini").is_file());
+    assert!(!config.paths.game_dir.join("bindings.ini").exists());
     assert!(config.paths.cache_dir.join("shaders").is_dir());
 }
 
@@ -457,7 +460,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
-    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
+    STREAMLINE_DIR MNK_BINDINGS PROFILE PROFILE_SECONDS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS

@@ -87,7 +87,7 @@ test('search combines translated and source hints, keys, raw settings, and safel
 })
 
 test('binding row defaults exactly match Rust, with the non-editable enabled flag left untouched', () => {
-  const defaults = bindings.split('impl Default for Bindings')[1].split('fn default_path')[0]
+  const defaults = bindings.split('impl Default for Bindings')[1].split('fn parse_with_extras')[0]
   const expected = Object.fromEntries([...defaults.matchAll(/\("(\w+)", &(\[[^\]]*\])\[\.\.\]\)/g)].map(m => [m[1], JSON.parse(m[2])]))
   assert.deepEqual(defaultKeys, expected)
   const props = Object.fromEntries([...defaults.matchAll(/^\s+(\w+): ("[^"]+"|true|false|[\d.]+)(?:\.to_owned\(\))?,/gm)]
