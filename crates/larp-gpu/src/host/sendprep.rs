@@ -487,6 +487,7 @@ impl Drop for Clear {
 /// once, sent ahead ([`super::late`]): `false` with the switch off (the
 /// caller sends them as before), else they are sent here.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
+    let _zone = larp_tracy::zone!("submit preparation: grouping and early sends");
     let m = mode();
     if m == OFF {
         return false;

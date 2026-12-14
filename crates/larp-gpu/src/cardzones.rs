@@ -85,6 +85,7 @@
 //! timestamp between, and the report scales what the first took.
 
 use crate::host::HostList;
+use crate::profile::{self, GpuSpan, Label, QuerySlot};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -122,13 +123,13 @@ fn times_init(on: &OnceLock<bool>) -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || profile::advanced()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || profile::gpu_session() != 0
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -177,12 +178,14 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+    _profile_slot: Option<QuerySlot>,
 }
 
 /// A place in a list where its work became another kind.
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    label: Option<Label>,
 }
 
 #[derive(Default)]
@@ -193,6 +196,9 @@ struct Marks {
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
+    examined: bool,
+    session: u64,
+    overflow: bool,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
@@ -226,13 +232,15 @@ impl OnList {
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.examined, m.session, m.overflow) = (false, 0, false);
     }
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
-fn stamps(count: u32) -> Option<Stamps> {
+fn stamps(count: u32, limited: bool) -> Option<Stamps> {
+    let slot = if limited { Some(QuerySlot::take()?) } else { None };
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
@@ -262,7 +270,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, _profile_slot: slot })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -270,20 +278,44 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    mark_kind(list, what, name, || None);
+}
+
+pub(crate) fn mark_pipeline(list: &HostList, p: &crate::pipeline::host::HostPipeline) {
+    mark_kind(list, p.pso.as_raw() as u64, || pipeline(p), || Some(Label::pipeline(p)));
+}
+
+#[inline(always)]
+fn mark_kind(
+    list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>, label: impl FnOnce() -> Option<Label>,
+) {
+    let profiling = profile::gpu_session() != 0;
+    if !profiling && !(times() || larp_tracy::ON) {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        marked(&list.list, &list.zones, key, scope, name, label);
     }
 }
 
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
-    mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+    mark_kind(list, name.as_ptr() as u64, || Cow::Borrowed(name), || {
+        let category = match name {
+            "layer: ray-tracing structure builds" => "ray-tracing structure builds (mixed)",
+            "layer: position copies for the builds" => "ray-tracing build input copies",
+            "layer: upscaler (XeSS)" => "XeSS",
+            "layer: DLSS Ray Reconstruction" => "DLSS Ray Reconstruction",
+            "layer: DLSS upscale" => "DLSS",
+            "layer: RCAS return to UAV" => "post-processing transition",
+            START => "list prelude",
+            _ => "Unknown",
+        };
+        Some(Label::own(category))
+    });
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -292,15 +324,25 @@ fn marked(
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
-    name: Cow<'static, str>,
+    name: impl FnOnce() -> Cow<'static, str>,
+    label: impl FnOnce() -> Option<Label>,
 ) {
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
-    if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+    if !m.examined {
+        m.examined = true;
+        let session = profile::gpu_session();
+        if profile::select_list(session) {
+            m.session = session;
+        }
+        let legacy = times() || larp_tracy::connected();
+        m.on = legacy || m.session != 0;
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
+            m.stamps = stamps(limit() as u32 + 2, !legacy);
             m.on = m.stamps.is_some();
+            if !m.on && m.session != 0 {
+                profile::missed_query();
+            }
         }
     }
     if !m.on {
@@ -308,6 +350,10 @@ fn marked(
     }
     if m.marks.len() == limit() {
         FULL.fetch_add(1, Ordering::Relaxed);
+        m.overflow = true;
+        if m.session != 0 {
+            profile::full_mark();
+        }
         return;
     }
     let at = m.marks.len() as u32;
@@ -315,7 +361,10 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name });
+    let profiled = (m.session != 0).then(label).flatten();
+    // User-provided shader names are for the legacy log / Tracy only.
+    let display = if times() || larp_tracy::ON { name() } else { Cow::Borrowed("") };
+    m.marks.push(Mark { scope, name: display, label: profiled });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -413,7 +462,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         Some(layer) => layer,
         None => {
             // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            let Some(stamps) = stamps(3, false) else {
                 return;
             };
             let zones = OnList::default();
@@ -425,7 +474,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, || Cow::Borrowed(name), || None);
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -671,6 +720,16 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if m.session != 0 && profile::gpu_session() == m.session {
+        let hz = crate::host::host().and_then(|host| host.profile_timestamp_hz(queue)).unwrap_or(0);
+        let valid = m.marks.len().saturating_sub(usize::from(m.overflow));
+        let spans = m.marks.iter().take(valid).enumerate().map(|(index, mark)| GpuSpan {
+            start: t[index],
+            end: t[index + 1],
+            label: mark.label.clone().unwrap_or_else(|| Label::own("Unknown")),
+        }).collect();
+        profile::gpu(m.session, queue, hz, spans, usize::from(m.overflow));
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that

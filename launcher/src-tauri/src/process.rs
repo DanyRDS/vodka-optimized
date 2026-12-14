@@ -482,6 +482,12 @@ fn prepare_command_for_adapter(
             let _ = crate::bindings::create_defaults(&bindings);
         }
         child.env("LARP_MNK_BINDINGS", bindings);
+        if std::env::var_os("LARP_PROFILE").is_none() {
+            child.env("LARP_PROFILE", &launch.profile_mode);
+        }
+        if std::env::var_os("LARP_PROFILE_SECONDS").is_none() {
+            child.env("LARP_PROFILE_SECONDS", launch.profile_seconds.to_string());
+        }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
 

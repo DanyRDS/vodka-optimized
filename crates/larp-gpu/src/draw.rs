@@ -4555,7 +4555,7 @@ impl State {
             self.flush_replay(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            crate::cardzones::mark_pipeline(list, p);
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }

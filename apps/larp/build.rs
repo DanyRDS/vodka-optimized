@@ -46,6 +46,14 @@ fn main() {
 /// release script looks for that exact text in the executable it packages,
 /// so it cannot ship an executable left over from an earlier build.
 fn build_id() {
+    println!("cargo:rerun-if-changed=../../CHANGELOG.md");
+    let version = include_str!("../../CHANGELOG.md").lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .filter_map(|line| line.split_whitespace().next())
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or("unknown");
+    println!("cargo:rustc-env=VODKA_UPSTREAM_VERSION={version}");
+    println!("cargo:rerun-if-env-changed=VODKA_COMMIT_SHA");
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
     let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));

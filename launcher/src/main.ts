@@ -2426,6 +2426,23 @@ function drawSettingsTabContent(): void {
           </div>
         </div>
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
+        <div class="setting-row">
+          <div class="setting-info">
+            <label class="setting-label" for="profiler-mode">Performance profiler</label>
+            <p class="setting-desc">Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.</p>
+          </div>
+          <div class="setting-control-cell">
+            <select id="profiler-mode" class="select-native" data-profile-mode="1">
+              ${(['off', 'standard', 'advanced'] as const).map(mode =>
+                `<option value="${mode}"${config.launch.profileMode === mode ? ' selected' : ''}>${mode.toUpperCase()}</option>`).join('')}
+            </select>
+            <select class="select-native" data-profile-seconds="1" aria-label="Benchmark duration">
+              ${([30, 60, 120, 300] as const).map(seconds =>
+                `<option value="${seconds}"${config.launch.profileSeconds === seconds ? ' selected' : ''}>${seconds} s</option>`).join('')}
+            </select>
+            <button type="button" class="btn sm" data-action="open-benchmarks">Open benchmark reports</button>
+          </div>
+        </div>
       </div>
       <div class="adv-section">
         <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
@@ -4075,6 +4092,13 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await invoke<void>('open_cache', { path: config.paths.cacheDir })
       break
     }
+    case 'open-benchmarks':
+      try {
+        await invoke<void>('open_benchmarks')
+      } catch (error) {
+        setNotice(error, true)
+      }
+      break
     case 'open-logs':
       await invoke<void>('open_logs')
       break
@@ -4552,6 +4576,18 @@ function wireEvents(): void {
       void changeMods(() => setMod(action, checked))
     } else if (target.dataset.autoscroll && target instanceof HTMLInputElement) {
       setAutoScroll(target.checked)
+    } else if (target.dataset.profileMode) {
+      const value = target.value
+      if (value === 'off' || value === 'standard' || value === 'advanced') {
+        config.launch.profileMode = value
+        void saveConfig().catch(() => undefined)
+      }
+    } else if (target.dataset.profileSeconds) {
+      const value = Number(target.value)
+      if (value === 30 || value === 60 || value === 120 || value === 300) {
+        config.launch.profileSeconds = value
+        void saveConfig().catch(() => undefined)
+      }
     } else if (target.dataset.launcherLanguage) {
       void changeLanguage(target.value).catch(error => setNotice(error, true))
     } else if (target.dataset.path) {

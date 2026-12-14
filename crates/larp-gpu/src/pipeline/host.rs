@@ -589,6 +589,7 @@ pub(crate) struct Stage {
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
+    pub(crate) profile_replaced: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -846,6 +847,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Performance recorder identity and sanitized shader metadata, made on the first sampled mark.
+    pub(crate) profile_id: std::sync::OnceLock<u64>,
+    pub(crate) profile_shaders: std::sync::OnceLock<Arc<str>>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -988,6 +992,7 @@ impl HostPipeline {
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: stage_fallback,
+                profile_replaced: translated.replaced,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -1265,6 +1270,8 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                profile_id: std::sync::OnceLock::new(),
+                profile_shaders: std::sync::OnceLock::new(),
                 group_base,
             });
         }
@@ -1347,6 +1354,8 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                profile_id: std::sync::OnceLock::new(),
+                profile_shaders: std::sync::OnceLock::new(),
                 group_base: None,
             });
         }
@@ -1513,6 +1522,8 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            profile_id: std::sync::OnceLock::new(),
+            profile_shaders: std::sync::OnceLock::new(),
             group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

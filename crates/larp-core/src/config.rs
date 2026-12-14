@@ -52,6 +52,12 @@ pub const PORTABLE_MARKER: &str = "vodka-optimized-portable.txt";
 pub const PORTABLE_PROFILE: &str = "vodka-optimized-state";
 const APP_ID: &str = "app.danyrds.vodka.optimized";
 
+/// Optimized-owned profile, independent of explicit game data/cache overrides.
+pub fn benchmark_profile() -> Result<PathBuf> {
+    let data = default_dir("data")?;
+    data.parent().map(Path::to_owned).context("missing Optimized profile")
+}
+
 fn default_dir(name: &str) -> Result<PathBuf> {
     if let Some(path) = std::env::current_exe().ok()
         .as_deref()

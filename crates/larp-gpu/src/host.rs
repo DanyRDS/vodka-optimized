@@ -10456,6 +10456,18 @@ impl Host {
         }
     }
 
+    pub(crate) fn profile_adapter(&self) -> Option<(String, u64)> {
+        // SAFETY: this reads immutable adapter information.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let end = desc.Description.iter().position(|&ch| ch == 0).unwrap_or(desc.Description.len());
+        Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64))
+    }
+
+    pub(crate) fn profile_timestamp_hz(&self, queue: usize) -> Option<u64> {
+        // SAFETY: query the clock of the queue that ran this list.
+        unsafe { self.queues.get(queue)?.GetTimestampFrequency().ok() }.filter(|&hz| hz != 0)
+    }
+
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
@@ -15323,6 +15335,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::list::thin_frame(now);
+        crate::profile::frame(now, || unsafe { GetForegroundWindow() == hwnd });
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -15454,7 +15467,20 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(busy, copy_mb);
+        if crate::profile::recording() {
+            crate::profile::window(crate::profile::Window {
+                now,
+                seconds: elapsed.as_secs_f64(),
+                frames: frames as u64,
+                prep_ms: cpu,
+                wait_ms: gpu,
+                copied_bytes: prep[1],
+                queued_busy: Some(busy),
+                dimensions: crate::dlss::dispatch_sizes(),
+            });
+        }
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);

@@ -611,6 +611,15 @@ fn open_directory(path: &Path) -> Result<()> {
 }
 
 #[tauri::command]
+fn open_benchmarks(state: State<'_, Launcher>) -> Reply<()> {
+    reply((|| {
+        let reports = config::private_target(&state.base, Path::new("benchmarks"))?;
+        ensure!(reports.is_dir(), "No benchmark reports yet. Record a benchmark first.");
+        open_directory(&reports)
+    })())
+}
+
+#[tauri::command]
 fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     let logs = state.base.join("logs");
     if !logs.is_dir() {
@@ -740,6 +749,7 @@ fn main() {
             previous_releases,
             install_update,
             open_logs,
+            open_benchmarks,
             open_cache,
             list_mods,
             check_mods_dir,
