@@ -122,9 +122,9 @@ impl Session {
                     self.unavailable_gpu += spans.len() as u64;
                 }
             }
-            Event::Window { session, values, memory } if session == self.id && self.windows.len() < MAX_WINDOWS => {
+            Event::Window { session, values } if session == self.id && self.windows.len() < MAX_WINDOWS => {
                 if values.now.duration_since(self.start).as_secs_f64() >= values.seconds {
-                    self.windows.push((values, memory));
+                    self.windows.push((values, sample_memory()));
                 }
             }
             _ => {}
@@ -186,10 +186,13 @@ impl Session {
             writeln!(cpu, "{elapsed:.6},{:.6},{},{:.6},{:.6},{},{}",
                 window.seconds, window.frames, window.prep_ms, window.wait_ms, window.copied_bytes,
                 float(window.queued_busy, ""))?;
+            let elapsed = (sample.sampled_at - self.start).as_secs_f64();
             for (key, val, unit, source) in [
                 ("budget", sample.budget, "bytes", "dxgi_local"),
                 ("usage", sample.usage, "bytes", "dxgi_local"),
                 ("budget_headroom", sample.budget.zip(sample.usage).map(|(b, u)| b.saturating_sub(u)), "bytes", "dxgi_local"),
+                ("budget", sample.shared.map(|(budget, _)| budget), "bytes", "dxgi_nonlocal"),
+                ("usage", sample.shared.map(|(_, usage)| usage), "bytes", "dxgi_nonlocal"),
                 ("free_in_heaps", Some(sample.free_heaps), "bytes", "internal_account"),
                 ("free_in_streamed_heaps", Some(sample.streamed_free), "bytes", "internal_account"),
                 ("streaming_pressure", Some(u64::from(sample.pressure)), "level", "internal_account"),

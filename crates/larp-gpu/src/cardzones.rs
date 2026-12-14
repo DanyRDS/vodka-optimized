@@ -296,26 +296,31 @@ fn mark_kind(
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name, label);
+        marked(&list.list, &list.zones, key, scope, None, name, label);
     }
 }
 
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
-    mark_kind(list, name.as_ptr() as u64, || Cow::Borrowed(name), || {
-        let category = match name {
-            "layer: ray-tracing structure builds" => "ray-tracing structure builds (mixed)",
-            "layer: position copies for the builds" => "ray-tracing build input copies",
-            "layer: upscaler (XeSS)" => "XeSS",
-            "layer: DLSS Ray Reconstruction" => "DLSS Ray Reconstruction",
-            "layer: DLSS upscale" => "DLSS",
-            "layer: RCAS return to UAV" => "post-processing transition",
-            START => "list prelude",
-            _ => "Unknown",
-        };
-        Some(Label::own(category))
-    });
+    mark_kind(list, name.as_ptr() as u64, || Cow::Borrowed(name), || Some(profile_kind(name)));
+}
+
+fn profile_kind(name: &'static str) -> Label {
+    Label::own(match name {
+        "layer: ray-tracing structure builds" => "ray-tracing structure builds (mixed)",
+        "layer: position copies for the builds" => "ray-tracing build input copies",
+        "layer: upscaler (XeSS)" => "XeSS",
+        "layer: DLSS Ray Reconstruction" => "DLSS Ray Reconstruction",
+        "layer: DLSS upscale" => "DLSS",
+        "layer: RCAS return to UAV" => "post-processing transition",
+        "layer: texture uploads" | "layer: uploads into texture objects" => "texture uploads",
+        "layer: heap scatter upload" | "layer: readback objects' bytes up" => "buffer uploads",
+        "layer: mip handles' copies" => "mip resource copies",
+        "layer: card copies brought up to date" | "layer: copies between card copies" | "layer: the present's copy" => "resource copies",
+        START => "list prelude",
+        _ => "Unknown",
+    })
 }
 
 /// A mark of `zones`, the marks of `list`, open.
@@ -324,6 +329,7 @@ fn marked(
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
+    selected: Option<u64>,
     name: impl FnOnce() -> Cow<'static, str>,
     label: impl FnOnce() -> Option<Label>,
 ) {
@@ -331,10 +337,10 @@ fn marked(
     let mut m = zones.marks();
     if !m.examined {
         m.examined = true;
-        let session = profile::gpu_session();
-        if profile::select_list(session) {
-            m.session = session;
-        }
+        m.session = selected.unwrap_or_else(|| {
+            let session = profile::gpu_session();
+            if profile::select_list(session) { session } else { 0 }
+        });
         let legacy = times() || larp_tracy::connected();
         m.on = legacy || m.session != 0;
         if m.on && m.stamps.is_none() {
@@ -454,7 +460,13 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() {
+        return;
+    }
+    let legacy = times() || larp_tracy::connected();
+    let session = profile::gpu_session();
+    let selected = if profile::select_list(session) { session } else { 0 };
+    if !legacy && selected == 0 {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -462,7 +474,10 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
         Some(layer) => layer,
         None => {
             // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3, false) else {
+            let Some(stamps) = stamps(3, !legacy) else {
+                if selected != 0 {
+                    profile::missed_query(selected);
+                }
                 return;
             };
             let zones = OnList::default();
@@ -474,7 +489,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, || Cow::Borrowed(name), || None);
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Some(selected), || Cow::Borrowed(name), || Some(profile_kind(name)));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 

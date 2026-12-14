@@ -250,6 +250,8 @@ pub(crate) struct Window {
 }
 
 struct Memory {
+    sampled_at: Instant,
+    shared: Option<(u64, u64)>,
     budget: Option<u64>,
     usage: Option<u64>,
     free_heaps: u64,
@@ -276,26 +278,32 @@ pub(crate) fn window(values: Window) {
     if session == 0 {
         return;
     }
-    let figures = crate::cardmem::figures();
+    offer(Event::Window { session, values });
+}
+
+fn sample_memory() -> Memory {
+    let sampled_at = Instant::now();
+    let [local, shared] = crate::host::host().map_or([None, None], |host| host.profile_video_memory());
     let account = crate::hostmem::now();
-    let memory = Memory {
-        budget: figures.map(|f| f.system),
-        usage: figures.map(|f| f.used),
+    Memory {
+        sampled_at,
+        shared,
+        budget: local.map(|(budget, _)| budget),
+        usage: local.map(|(_, usage)| usage),
         free_heaps: account.free[0],
         streamed_free: account.streamed_free,
         pressure: crate::cardmem::pressure_level(),
         pools: crate::hostmem::POOLS.iter().zip(account.pools)
             .map(|(pool, [local, nonlocal])| (pool.name(), local, nonlocal)).collect(),
         process_working_set: working_set(),
-    };
-    offer(Event::Window { session, values, memory });
+    }
 }
 
 enum Event {
     Wake,
     Frame { session: u64, seq: u64, now: Instant },
     Gpu { session: u64, queue: usize, hz: u64, spans: Vec<GpuSpan>, unavailable: usize },
-    Window { session: u64, values: Window, memory: Memory },
+    Window { session: u64, values: Window },
 }
 
 fn offer(event: Event) {

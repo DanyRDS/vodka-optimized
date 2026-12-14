@@ -1278,9 +1278,9 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// per queue waits for the newest signal on it and notes the moment the
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
-static PROFILE_CARD_CLOCK_READY: AtomicBool = AtomicBool::new(false);
-
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+// The existing queue-occupancy sampler is usable only with both idle watchers.
+static PROFILE_CARD_CLOCK_READY: AtomicBool = AtomicBool::new(false);
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -16392,23 +16392,24 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
-    /// The card's memory as the system accounts it to this process, in
-    /// bytes: the budget and the use of the card's own memory, then of the
-    /// PC's memory shared with the card (where the system moves what does
-    /// not fit on the card).
-    pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+    fn video_segment(&self, segment: DXGI_MEMORY_SEGMENT_GROUP) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO> {
         let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: this read-only query fills our structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, segment, &mut info) }.ok()?;
+        Some(info)
+    }
+
+    pub(crate) fn profile_video_memory(&self) -> [Option<(u64, u64)>; 2] {
+        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL]
+            .map(|segment| self.video_segment(segment).map(|info| (info.Budget, info.CurrentUsage)))
+    }
+
+    /// The card's memory as the system accounts it to this process, in
+    /// bytes: local budget and usage, then non-local budget and usage.
+    pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        let own = self.video_segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+        let shared = self.video_segment(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
