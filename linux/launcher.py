@@ -39,7 +39,7 @@ def config_path():
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     if not base.is_absolute():
         base = Path.home() / ".config"
-    return base / "vodka" / "launcher.json"
+    return base / "vodka-optimized" / "launcher.json"
 
 
 def settings(path):
@@ -95,7 +95,7 @@ def commands(action, values):
     run = ["bash", str(HERE / "run.sh")]
     if action == "compiler":
         return [[*setup, "--install-compiler"]], env
-    base = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "vodka"
+    base = Path(env.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "vodka-optimized"
 
     def prefix(name):
         original = os.environ.get("WINEPREFIX") if name == inherited else None
@@ -210,7 +210,7 @@ class Launcher:
         self.events = queue.Queue(maxsize=2048)
         self.fields = []
         self.values = {key: StringVar(root, val) for key, val in settings(path).items()}
-        root.title("VODKA  /  Linux")
+        root.title("VODKA Optimized  /  Linux")
         root.protocol("WM_DELETE_WINDOW", self.close)
         bg, panel, border, text, muted, orange = "#141619", "#21252b", "#343941", "#f6f6f7", "#bec3cd", "#ff883e"
         style = ttk.Style(root)

@@ -1,5 +1,18 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "Import from VODKA or LarpCity": "Импорт из VODKA или LarpCity",
+  "Looking for saves…": "Поиск сохранений…",
+  "Choose the original installation or its data folder to find saves.": "Выберите исходную папку установки или её папку данных, чтобы найти сохранения.",
+  "Select a compatible cache folder": "Выберите папку совместимого кэша",
+  "Select the settings file to copy": "Выберите файл настроек для копирования",
+  "Select your original VODKA or LarpCity folder": "Выберите папку оригинальной VODKA или LarpCity",
+  "Copy Settings.ini": "Копировать Settings.ini",
+  "Copy Bindings.ini": "Копировать Bindings.ini",
+  "Copy launcher preferences": "Копировать настройки лаунчера",
+  "Copy compatible cache": "Копировать совместимый кэш",
+  "Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?": "Копируйте кэш только из совместимой версии VODKA для той же видеокарты, драйвера и настроек рендеринга. Продолжить?",
+  "Copy launcher preferences, preserve your paths and back up the current configuration?": "Скопировать настройки лаунчера, сохранив пути и резервную копию текущей конфигурации?",
+  "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.": "Optimized будет читать и записывать файлы по этому пути. Если его использует и оригинальная VODKA, обе сборки могут менять одни и те же файлы. Чтобы сохранить изоляцию, используйте путь Optimized по умолчанию или импортируйте копию.",
   "Automatic controller layout": "Автоматическая раскладка геймпада",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Подстраивает клавиши при передвижении пешком под раскладку геймпада в игре. Отключите, чтобы использовать свои назначения напрямую.",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "Назначения клавиш на диске изменились. Ваша правка не сохранена. Загрузите назначения заново и повторите попытку.",

@@ -240,36 +240,15 @@ impl Config {
                     .map(Path::to_owned)
             })
             .unwrap_or_default();
-        let larp_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
-            .into_iter()
-            .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .flat_map(|dir| {
-                [
-                    dir.join("vodka.exe"),
-                    dir.join("bin").join("vodka.exe"),
-                    dir.join("larp.exe"),
-                    dir.join("bin").join("larp.exe"),
-                ]
-            })
+        let larp_exe = beside.into_iter()
+            .flat_map(|dir| [dir.join("vodka.exe"), dir.join("bin").join("vodka.exe")])
             .find(|file| file.is_file())
             .unwrap_or_default();
-        let bindings = from_env("LARP_MNK_BINDINGS").unwrap_or_else(|| {
-            let file = game_dir.join("bindings.ini");
-            if file.is_absolute() && file.is_file() {
-                file
-            } else {
-                PathBuf::new()
-            }
-        });
-        let data_dir = from_env("LARP_DATA_DIR")
-            .or_else(|| existing_subdir(&game_dir, "data"))
-            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
-            .unwrap_or_else(|| base.join("data"));
-        // A portable install keeps its cache beside the launcher (#709).
-        let cache_dir = from_env("LARP_CACHE_DIR")
-            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
-            .unwrap_or_else(|| base.join("cache"));
+        // Only the Optimized profile supplies writable defaults. A game folder
+        // can contain another launcher's data, cache and key bindings.
+        let bindings = PathBuf::new();
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
         Self {
             paths: Paths {
                 game_dir,
@@ -426,6 +405,22 @@ impl Config {
     }
 }
 
+/// Reject links and junctions along Optimized-owned paths before writing.
+pub fn private_target(base: &Path, relative: &Path) -> Result<PathBuf> {
+    let target = base.join(relative);
+    for path in target.ancestors() {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => ensure!(!crate::save_import::is_link(&meta), "Optimized cannot use a linked profile path: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if path == base {
+            break;
+        }
+    }
+    Ok(target)
+}
+
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "Choose an absolute path");
     // Keep the user-facing Windows path syntax for arguments and environment variables.
@@ -449,13 +444,6 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
         "Choose a folder outside the LARP source tree"
     );
     Ok(path)
-}
-
-/// `<dir>/<name>` when `dir` is absolute and already holds that folder:
-/// the `data` and `cache` folders of a packaged or portable install.
-fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
-    let sub = dir.join(name);
-    (sub.is_absolute() && sub.is_dir()).then_some(sub)
 }
 
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
@@ -744,25 +732,14 @@ mod tests {
     }
 
     #[test]
-    fn existing_subdir_finds_portable_folders_only_when_present() {
-        let install = tempfile::tempdir().unwrap();
-        fs::create_dir(install.path().join("cache")).unwrap();
-        fs::write(install.path().join("data"), b"").unwrap();
-
-        assert_eq!(
-            existing_subdir(install.path(), "cache"),
-            Some(install.path().join("cache"))
-        );
-        assert_eq!(
-            existing_subdir(install.path(), "data"),
-            None,
-            "a file is not a folder"
-        );
-        assert_eq!(existing_subdir(install.path(), "missing"), None);
-        assert_eq!(
-            existing_subdir(Path::new(""), "src"),
-            None,
-            "an unset directory never resolves against the working directory"
-        );
+    fn defaults_are_under_the_optimized_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("optimized");
+        let paths = Config::initial(&profile).paths;
+        assert_eq!(paths.data_dir, profile.join("data"));
+        assert_eq!(paths.cache_dir, profile.join("cache"));
+        assert!(paths.bindings.as_os_str().is_empty());
+        assert!(!profile.exists());
     }
+
 }

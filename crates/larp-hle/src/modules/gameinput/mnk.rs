@@ -1161,64 +1161,14 @@ struct LiveStore {
     bindings: Mutex<Arc<Bindings>>,
 }
 
-/// Resolves an existing `bindings.ini` (env override -> package root -> exe dir ->
-/// `%LOCALAPPDATA%\larp`), or picks where to auto-create one when none exists.
-fn resolve_bindings_path(
-    env_path: Option<PathBuf>,
-    exe_dir: Option<&Path>,
-    local_app_data: Option<&Path>,
-) -> (PathBuf, bool) {
-    if let Some(p) = env_path
-        && !p.as_os_str().is_empty()
-    {
-        let exists = p.is_file();
-        return (p, exists);
+/// Explicit bindings override the same private data root used by the title.
+fn configured_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("LARP_MNK_BINDINGS").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path));
     }
-    let in_bin_dir = exe_dir
-        .and_then(|d| d.file_name())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-    let parent_root = if in_bin_dir { exe_dir.and_then(|d| d.parent()) } else { None };
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
-    if let Some(root) = parent_root {
-        candidates.push(root.join("bindings.ini"));
-    }
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("bindings.ini"));
-    }
-    if let Some(lad) = local_app_data {
-        candidates.push(lad.join("larp").join("bindings.ini"));
-    }
-    for cand in &candidates {
-        if cand.is_file() {
-            return (cand.clone(), true);
-        }
-    }
-    // None exist yet: prefer package root if `vodka.exe` lives in `bin\` beside
-    // `options.ini` or `series-x.cmd`, else beside `vodka.exe`, else `%LOCALAPPDATA%\larp`.
-    if let Some(root) = parent_root
-        && (root.join("options.ini").is_file() || root.join("series-x.cmd").is_file())
-    {
-        return (root.join("bindings.ini"), false);
-    }
-    if let Some(dir) = exe_dir {
-        return (dir.join("bindings.ini"), false);
-    }
-    if let Some(lad) = local_app_data {
-        return (lad.join("larp").join("bindings.ini"), false);
-    }
-    (PathBuf::from("bindings.ini"), false)
-}
-
-fn fallback_base() -> Option<PathBuf> {
-    std::env::var_os("LARP_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-}
-
-fn configured_path() -> (PathBuf, bool) {
-    let env_path = std::env::var_os("LARP_MNK_BINDINGS").map(PathBuf::from);
-    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_bindings_path(env_path, exe_dir.as_deref(), fallback_base().as_deref())
+    larp_core::Config::load()
+        .map(|config| config.data_dir.join("bindings.ini"))
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn controller_prompts(b: &Bindings) -> PromptMode {
@@ -1240,8 +1190,14 @@ fn store() -> Option<&'static LiveStore> {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
                 return None;
             }
-            let (mut path, exists) = configured_path();
-            let raw_text = if exists {
+            let path = match configured_path() {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!("mouse and keyboard: could not locate Optimized bindings: {error}");
+                    return None;
+                }
+            };
+            let raw_text = if path.is_file() {
                 match std::fs::read_to_string(&path) {
                     Ok(s) => s,
                     Err(e) => {
@@ -1253,17 +1209,7 @@ fn store() -> Option<&'static LiveStore> {
                 // Auto-create default bindings.ini so MnK works out of the box even
                 // without a pre-copied bindings.ini.
                 if let Err(e) = save_atomic(&path, DEFAULT_BINDINGS_INI) {
-                    if let Some(base) = fallback_base() {
-                        let fallback = base.join("larp").join("bindings.ini");
-                        if save_atomic(&fallback, DEFAULT_BINDINGS_INI).is_ok() {
-                            path = fallback;
-                            tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
-                        } else {
-                            tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
-                        }
-                    } else {
-                        tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
-                    }
+                    tracing::warn!(file = %path.display(), "mouse and keyboard: could not create bindings.ini ({e}); using built-in defaults in memory");
                 } else {
                     tracing::info!(file = %path.display(), "mouse and keyboard: created default bindings.ini");
                 }
@@ -1444,11 +1390,8 @@ pub fn prompt_mode() -> PromptMode {
     // Controller-only play still uses the saved icon preference. Never create a binding file here.
     static PAD_PROMPTS: OnceLock<PromptMode> = OnceLock::new();
     *PAD_PROMPTS.get_or_init(|| {
-        let (path, exists) = configured_path();
-        if !exists {
-            return PromptMode::Auto;
-        }
-        std::fs::read_to_string(path).ok()
+        configured_path().ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| parse(&text).ok())
             .map_or(PromptMode::Auto, |b| controller_prompts(&b))
     })
@@ -4686,30 +4629,6 @@ mod tests {
         let disabled = parse("Enabled = off\nA = Shift\n").expect("Enabled=off parses");
         assert!(!disabled.enabled);
 
-        // Fallback path resolution checks package root, exe dir, and auto-create target.
-        let tmp = std::env::temp_dir().join(format!("larp-mnk-resolve-{}", std::process::id()));
-        let bin = tmp.join("bin");
-        let lad = tmp.join("lad");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(tmp.join("options.ini"), "frame_rate = 60\n").unwrap();
-        // No bindings.ini anywhere -> chooses package root beside options.ini to auto-create.
-        assert_eq!(
-            resolve_bindings_path(None, Some(&bin), Some(&lad)),
-            (tmp.join("bindings.ini"), false)
-        );
-        // Dropping bindings.ini beside bin\larp.exe (old v2026.12.05 habit) is found automatically.
-        std::fs::write(bin.join("bindings.ini"), "A = Shift\n").unwrap();
-        assert_eq!(
-            resolve_bindings_path(None, Some(&bin), Some(&lad)),
-            (bin.join("bindings.ini"), true)
-        );
-        // Package root bindings.ini takes precedence over bin\bindings.ini.
-        std::fs::write(tmp.join("bindings.ini"), "A = Shift\n").unwrap();
-        assert_eq!(
-            resolve_bindings_path(None, Some(&bin), Some(&lad)),
-            (tmp.join("bindings.ini"), true)
-        );
         // Default bindings include IJKL right-stick minigame fallback without polluting R-stick prompts.
         assert_eq!(parsed.axes[6], vec![b'J']);
         assert_eq!(parsed.axes[7], vec![b'L']);
@@ -4762,7 +4681,6 @@ mod tests {
         assert_eq!(cin_ws.right_trigger, 1.0);
         assert_eq!(cin_ws.left_y, 1.0);
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

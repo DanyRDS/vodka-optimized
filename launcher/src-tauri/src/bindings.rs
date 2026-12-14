@@ -194,40 +194,24 @@ impl Default for Bindings {
 const FILE: &str = "bindings.ini";
 const CHANGED: &str = "bindings-changed";
 
-/// Keep using a fallback created while the game folder was read-only, even
-/// after it becomes writable. A file in the game folder still takes priority.
-fn default_path(game_dir: &Path, data_dir: &Path) -> PathBuf {
-    let in_game = game_dir.join(FILE);
-    if data_dir.as_os_str().is_empty() {
-        return in_game;
-    }
-    let in_data = data_dir.join(FILE);
-    match fs::metadata(&in_game) {
-        // A directory blocks both loading and creating the default file.
-        Ok(meta) if meta.is_dir() => in_data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound && in_data.is_file() => in_data,
-        _ => in_game,
-    }
-}
-
 // A moved installation may leave a stale pinned file (#311). Only a confirmed
 // missing file can fall back. Let the caller report any access errors.
 pub fn use_configured(bindings: &Path) -> bool {
     !bindings.as_os_str().is_empty() && !matches!(bindings.try_exists(), Ok(false))
 }
 
-pub fn resolve_path(bindings: &Path, game_dir: &Path, data_dir: &Path, base: &Path) -> PathBuf {
+pub fn resolve_path(bindings: &Path, _game_dir: &Path, data_dir: &Path, base: &Path) -> PathBuf {
     if use_configured(bindings) {
         return bindings.to_owned();
     }
-    if !game_dir.as_os_str().is_empty() {
-        return default_path(game_dir, data_dir);
+    if data_dir.is_absolute() {
+        return data_dir.join(FILE);
     }
     base.join(FILE)
 }
 
-/// Play, Save and Reset can fall back only when creating a missing default.
-/// Never redirect an explicit path or hide a validation or existing-file error.
+/// Play, Save and Reset agree on the same private default and never fall
+/// back to a game directory after a write error.
 pub fn write_resolved<T>(
     bindings: &Path,
     game_dir: &Path,
@@ -240,25 +224,7 @@ pub fn write_resolved<T>(
     if let Some(source) = expected {
         ensure!(target == source.path, CHANGED);
     }
-    let error = match write(&target) {
-        Ok(payload) => return Ok(payload),
-        Err(error) => error,
-    };
-    let default_in_game = !use_configured(bindings)
-        && !game_dir.as_os_str().is_empty()
-        && !data_dir.as_os_str().is_empty()
-        && target == game_dir.join(FILE)
-        && expected.is_none_or(|source| source.digest.is_none());
-    let fallback = data_dir.join(FILE);
-    if !default_in_game
-        || fallback == target
-        || !error.chain().any(|cause| cause.is::<std::io::Error>())
-        || !matches!(target.try_exists(), Ok(false))
-    {
-        return Err(error);
-    }
-    // A newly created fallback must never be overwritten with the old draft.
-    write(&fallback).map_err(|second| if second.to_string() == CHANGED { second } else { error })
+    write(&target)
 }
 
 fn parse_flag(input: &str) -> Option<bool> {
@@ -1166,141 +1132,28 @@ mod tests {
     }
 
     #[test]
-    fn the_default_file_is_the_game_folders_unless_only_the_data_folder_has_one() {
+    fn defaults_ignore_bindings_in_the_game_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let (game, data, base) = (
-            dir.path().join("game"),
-            dir.path().join("data"),
-            dir.path().join("base"),
-        );
-        fs::create_dir_all(&game).unwrap();
-        fs::create_dir_all(&data).unwrap();
+        let game = dir.path().join("game");
+        let data = dir.path().join("data");
+        let base = dir.path().join("profile");
+        fs::create_dir(&game).unwrap();
+        let original = game.join(FILE);
+        let text = "A = Enter\n";
+        fs::write(&original, text).unwrap();
         let none = Path::new("");
-        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
-
-        // Neither is there yet: the game folder's, made on the first edit.
-        assert_eq!(resolve_path(none, &game, &data, &base), in_game);
-        // Play made the defaults in the data folder: that is the file to edit.
-        fs::write(&in_data, "A = Enter\n").unwrap();
-        assert_eq!(resolve_path(none, &game, &data, &base), in_data);
-        // The game folder's own file comes first, as it does for Play.
-        fs::write(&in_game, "A = Enter\n").unwrap();
-        assert_eq!(resolve_path(none, &game, &data, &base), in_game);
-
-        // A stale path follows Play's fallback until the chosen file returns.
-        let chosen = dir.path().join("custom.ini");
-        assert_eq!(resolve_path(&chosen, &game, &data, &base), in_game);
-        fs::write(&chosen, "X = Space\n").unwrap();
-        assert_eq!(resolve_path(&chosen, &game, &data, &base), chosen);
-        // Without a data folder, and without a game folder, as before.
-        fs::remove_file(&in_game).unwrap();
-        assert_eq!(resolve_path(none, &game, none, &base), in_game);
-        assert_eq!(
-            resolve_path(none, none, &data, &base),
-            base.join("bindings.ini")
-        );
-    }
-
-    #[test]
-    fn a_default_file_the_game_folder_refuses_is_written_to_the_data_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let (game, data, base) = (
-            dir.path().join("game"),
-            dir.path().join("data"),
-            dir.path().join("base"),
-        );
-        fs::create_dir_all(&game).unwrap();
-        let none = Path::new("");
-        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
-        let loaded = load(&resolve_path(none, &game, &data, &base)).unwrap();
-        let mut edited = loaded.bindings.unwrap();
-        edited.sensitivity = 0.2;
-        // Inject a creation failure without relying on platform-specific ACLs.
-        let saved = write_resolved(none, &game, &data, &base, Some(&loaded.source), |path| {
-            if path == in_game {
-                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into());
-            }
-            edit(path, &loaded.source, Some(edited.clone()))
-        })
-        .unwrap();
-        assert_eq!(saved.source.path, in_data);
-        assert!(saved.source.digest.is_some());
-        assert_eq!(load(&in_data).unwrap().bindings.unwrap().sensitivity, 0.2);
-        assert!(!in_game.exists());
-        // From then on it is the file loaded and reset too.
-        assert_eq!(resolve_path(none, &game, &data, &base), in_data);
-        let defaults = write_resolved(none, &game, &data, &base, None, reset).unwrap();
-        assert_eq!(defaults.source.path, in_data);
-        assert_eq!(
-            defaults.bindings.unwrap().sensitivity,
-            Bindings::default().sensitivity
-        );
-
-        // Bindings that do not validate are refused once, with their own error.
-        fs::remove_file(&in_data).unwrap();
-        let invalid = Bindings {
-            sensitivity: -1.0,
-            ..Bindings::default()
-        };
-        let error = write_resolved(none, &game, &data, &base, None, |path| {
-            save(path, invalid.clone())
-        })
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("sensitivity"), "{error:#}");
-        assert!(!in_data.exists());
-
-        // A directory occupying the name also prevents the initial load in the editor.
-        fs::create_dir(&in_game).unwrap();
+        assert_eq!(resolve_path(none, &game, none, &base), base.join(FILE));
         let fresh = load(&resolve_path(none, &game, &data, &base)).unwrap();
-        assert!(fresh.source.digest.is_none());
-        assert_eq!(fresh.source.path, in_data);
-        assert_eq!(write_resolved(none, &game, &data, &base, None, reset).unwrap().source.path, in_data);
+        let saved = write_resolved(none, &game, &data, &base, Some(&fresh.source), |path| {
+            edit(path, &fresh.source, None)
+        }).unwrap();
+        assert_eq!(saved.source.path, data.join(FILE));
+        assert_eq!(fs::read_to_string(&original).unwrap(), text);
+        assert_eq!(resolve_path(&original, &game, &data, &base), original);
     }
 
     #[test]
-    fn only_a_missing_default_file_falls_back_to_the_data_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let (game, data, base) = (
-            dir.path().join("game"),
-            dir.path().join("data"),
-            dir.path().join("base"),
-        );
-        fs::create_dir_all(&game).unwrap();
-        let none = Path::new("");
-        let (in_game, in_data) = (game.join("bindings.ini"), data.join("bindings.ini"));
-        let tried = std::cell::RefCell::new(Vec::new());
-        let refuse = |path: &Path| -> Result<BindingsPayload> {
-            tried.borrow_mut().push(path.to_owned());
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-                .with_context(|| format!("refused {}", path.display()))
-        };
-        let attempts = |bindings: &Path, game: &Path, data: &Path| {
-            tried.borrow_mut().clear();
-            let error = write_resolved(bindings, game, data, &base, None, refuse).unwrap_err();
-            // The error reported is the first file's.
-            assert!(format!("{error:#}").contains(&tried.borrow()[0].display().to_string()));
-            tried.borrow().clone()
-        };
-
-        // The default file is not there: the game folder, then the data folder.
-        assert_eq!(
-            attempts(none, &game, &data),
-            [in_game.clone(), in_data.clone()]
-        );
-        // It is there but cannot be written: its error is reported, as Play keeps reading it.
-        fs::write(&in_game, "A = Enter\n").unwrap();
-        assert_eq!(attempts(none, &game, &data), [in_game.clone()]);
-        // A file chosen in Settings, and a launcher without a data or game folder: no other file.
-        let chosen = dir.path().join("custom.ini");
-        fs::write(&chosen, "B = X").unwrap();
-        assert_eq!(attempts(&chosen, &game, &data), [chosen.clone()]);
-        fs::remove_file(&in_game).unwrap();
-        assert_eq!(attempts(none, &game, none), [in_game.clone()]);
-        assert_eq!(attempts(none, none, &data), [base.join("bindings.ini")]);
-    }
-
-    #[test]
-    fn save_and_reset_reject_switched_targets_and_in_game_edits() {
+    fn save_and_reset_reject_switched_targets_and_stale_content() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path();
         let game = base.join("game");
@@ -1326,13 +1179,9 @@ mod tests {
         let fresh = open(none);
         fs::write(&data_file, "A = S\n").unwrap();
         reject(none, &fresh);
-        // Identical content in the other folder is still a different target.
         let from_data = open(none);
         fs::copy(&data_file, &game_file).unwrap();
-        reject(none, &from_data);
-        let from_game = open(none);
-        fs::remove_file(&game_file).unwrap();
-        reject(none, &from_game);
+        assert_eq!(open(none).source.path, data_file);
         // Same size and same path, independent of filesystem timestamp precision.
         fs::write(&data_file, "A = D\n").unwrap();
         reject(none, &from_data);

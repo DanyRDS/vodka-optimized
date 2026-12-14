@@ -48,37 +48,44 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `<name>` beside the running executable when that folder already exists
-/// (a portable install keeps `data` and `cache` there), else
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
+pub const PORTABLE_MARKER: &str = "vodka-optimized-portable.txt";
+pub const PORTABLE_PROFILE: &str = "vodka-optimized-state";
+const APP_ID: &str = "app.danyrds.vodka.optimized";
+
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let exe = std::env::current_exe().ok();
-    if let Some(dir) = exe
+    if let Some(path) = std::env::current_exe().ok()
         .as_deref()
         .and_then(Path::parent)
-        .and_then(|dir| portable_dir(dir, name))
+        .and_then(portable_profile)
     {
-        return Ok(dir);
+        return Ok(path.join(name));
     }
     default_dir_from(name, |key| std::env::var_os(key))
 }
 
 fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
-    // An empty base would put user data in the current working directory.
-    let var = |key| var(key).filter(|value| !value.is_empty());
-    let base = var("LOCALAPPDATA")
-        .or_else(|| var("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".cache")))
+    let var = |key| var(key).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if let Some(local) = var("LOCALAPPDATA") {
+        return Ok(local.join(APP_ID).join(name));
+    }
+    let (xdg, fallback) = if name == "cache" {
+        ("XDG_CACHE_HOME", ".cache")
+    } else {
+        ("XDG_DATA_HOME", ".local/share")
+    };
+    let base = var(xdg)
+        .or_else(|| var("HOME").map(|home| home.join(fallback)))
         .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
-    Ok(base.join("larp").join(name))
+    let base = base.join("vodka-optimized");
+    Ok(if name == "cache" { base } else { base.join(name) })
 }
 
-/// `<dir>/<name>` when it is an existing folder outside the source tree.
-/// A build run from the repository never picks up a folder inside it.
-fn portable_dir(dir: &Path, name: &str) -> Option<PathBuf> {
-    let candidate = dir.join(name);
-    (candidate.is_dir() && ensure_outside_repo(&candidate).is_ok()).then_some(candidate)
+pub fn portable_profile(dir: &Path) -> Option<PathBuf> {
+    let marker = dir.join(PORTABLE_MARKER);
+    let profile = dir.join(PORTABLE_PROFILE);
+    (std::fs::symlink_metadata(marker).is_ok_and(|meta| meta.file_type().is_file())
+        && ensure_outside_repo(&profile).is_ok())
+        .then_some(profile)
 }
 
 #[cfg(test)]
@@ -105,18 +112,17 @@ mod tests {
         ];
         assert_eq!(
             dir(&all).unwrap(),
-            Path::new("/local").join("larp").join("cache")
+            Path::new("/local").join(APP_ID).join("cache")
         );
         assert_eq!(
             dir(&all[..2]).unwrap(),
-            Path::new("/xdg").join("larp").join("cache")
+            Path::new("/xdg").join("vodka-optimized")
         );
         assert_eq!(
             dir(&all[..1]).unwrap(),
             Path::new("/home/u")
                 .join(".cache")
-                .join("larp")
-                .join("cache")
+                .join("vodka-optimized")
         );
         assert_eq!(dir(&[]), None);
     }
@@ -134,42 +140,32 @@ mod tests {
             .unwrap(),
             Path::new("/home/u")
                 .join(".cache")
-                .join("larp")
-                .join("cache")
+                .join("vodka-optimized")
         );
         assert_eq!(dir(&[("XDG_CACHE_HOME", "")]), None);
         assert_eq!(dir(&[("HOME", "")]), None);
     }
 
     #[test]
-    fn portable_dir_uses_an_existing_folder_beside_the_executable() {
-        let install = Scratch::new("existing");
+    fn picks_only_the_optimized_portable_profile() {
+        let install = Scratch::new("optimized-portable");
         std::fs::create_dir(install.0.join("data")).unwrap();
-
-        assert_eq!(
-            portable_dir(&install.0, "data"),
-            Some(install.0.join("data"))
-        );
-        assert_eq!(
-            portable_dir(&install.0, "cache"),
-            None,
-            "a missing folder falls back to the default"
-        );
+        std::fs::create_dir(install.0.join("cache")).unwrap();
+        std::fs::write(install.0.join("vodka-portable.txt"), b"").unwrap();
+        assert_eq!(portable_profile(&install.0), None);
+        std::fs::write(install.0.join(PORTABLE_MARKER), b"").unwrap();
+        assert_eq!(portable_profile(&install.0), Some(install.0.join(PORTABLE_PROFILE)));
     }
 
     #[test]
-    fn portable_dir_ignores_a_file_with_the_folder_name() {
-        let install = Scratch::new("file");
-        std::fs::write(install.0.join("cache"), b"").unwrap();
-
-        assert_eq!(portable_dir(&install.0, "cache"), None);
+    fn unix_data_stays_out_of_cache() {
+        let var = |key: &str| match key {
+            "XDG_DATA_HOME" => Some(OsString::from("/data")),
+            "XDG_CACHE_HOME" => Some(OsString::from("/cache")),
+            _ => None,
+        };
+        assert_eq!(default_dir_from("data", var).unwrap(), Path::new("/data/vodka-optimized/data"));
+        assert_eq!(default_dir_from("cache", var).unwrap(), Path::new("/cache/vodka-optimized"));
     }
 
-    #[test]
-    fn portable_dir_never_picks_a_folder_inside_the_source_tree() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        // `crates` always exists in the workspace; it stands in for a `data`
-        // folder next to a binary built into the checkout.
-        assert_eq!(portable_dir(&root, "crates"), None);
-    }
 }

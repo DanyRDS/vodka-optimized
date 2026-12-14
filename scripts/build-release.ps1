@@ -8,6 +8,8 @@ the script checks that both executables carry that ID, so an executable left ove
 earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
 vodka.exe that way). It also refuses a checkout with uncommitted changes and versions that
 disagree between the launcher manifests and CHANGELOG.md.
+.PARAMETER IncludeD3D12Runtime
+Bundles the verified Microsoft Direct3D 12 Agility SDK and its licenses in the Windows package.
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
@@ -29,6 +31,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
+    [switch]$IncludeD3D12Runtime,
     [switch]$WithLinux,
     [switch]$AllowDirty,
     [switch]$Help
@@ -254,6 +257,7 @@ if ($SkipBuild) {
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
+        VODKA_COMMIT_SHA = $commit
     } { cargo build --release --locked }
 }
 
@@ -342,6 +346,11 @@ $subfolders = @{
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
 }
+$runtimeEntries = @()
+if ($IncludeD3D12Runtime) {
+    $subfolders['D3D12'] = '^(D3D12Core\.dll|LICENSE(-CODE)?\.txt)$'
+    $runtimeEntries = @('D3D12/D3D12Core.dll', 'D3D12/LICENSE.txt', 'D3D12/LICENSE-CODE.txt')
+}
 $copies = [ordered]@{
     'linux/run.sh' = 'linux\run.sh'
     'linux/setup.sh' = 'linux\setup.sh'
@@ -407,10 +416,14 @@ try {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
     }
 
+    if ($IncludeD3D12Runtime) {
+        & (Join-Path $PSScriptRoot 'get-runtimes.ps1') -Destination $payload -Components D3D12
+    }
+
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) + $runtimeEntries +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })
     $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
     try {

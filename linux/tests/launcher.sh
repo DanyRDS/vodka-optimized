@@ -85,6 +85,16 @@ bash "$setup" --install-compiler
 if compgen -G "$package/.vodka-compiler.*" >/dev/null; then exit 1; fi
 
 bash "$setup" --check
+export XDG_DATA_HOME="$scratch/xdg-data" XDG_CACHE_HOME="$scratch/xdg-cache"
+mkdir -p "$XDG_DATA_HOME/vodka/data" "$XDG_CACHE_HOME/vodka"
+env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u LARP_DATA_DIR -u LARP_CACHE_DIR -u WINEPREFIX \
+    bash "$run" --print-env --config > "$scratch/isolated" 2> "$scratch/isolated-warning"
+grep -Fxq "WINEPREFIX=$XDG_DATA_HOME/vodka-optimized/proton" "$scratch/isolated"
+expected_data=$XDG_DATA_HOME/vodka-optimized/data
+expected_cache=$XDG_CACHE_HOME/vodka-optimized
+grep -Fxq "LARP_DATA_DIR=Z:${expected_data//\//\\}" "$scratch/isolated"
+grep -Fxq "LARP_CACHE_DIR=Z:${expected_cache//\//\\}" "$scratch/isolated"
+[[ ! -s $scratch/isolated-warning ]]
 steam=$HOME/.local/share/Steam
 flatpak=$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam
 system=$HOME/system/steam/compatibilitytools.d
@@ -93,7 +103,8 @@ install_fake_proton() {
     cp "$PROTONPATH/proton" "$1/proton"
 }
 expect_proton() {
-    env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
+    env -u PROTONPATH -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u LARP_DATA_DIR -u LARP_CACHE_DIR -u WINEPREFIX \
+        bash "$run" --print-env --config > "$scratch/discovered" 2> "$scratch/advisory"
     grep -Fxq "PROTONPATH=$1" "$scratch/discovered"
     if [[ ${2:-} == warn ]]; then
         grep -Fq 'GE-Proton 11-16' "$scratch/advisory"

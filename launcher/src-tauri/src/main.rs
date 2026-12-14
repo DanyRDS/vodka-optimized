@@ -55,6 +55,8 @@ fn reply<T>(result: Result<T>) -> Reply<T> {
 #[serde(rename_all = "camelCase")]
 struct Bootstrap {
     app_version: String,
+    build_id: &'static str,
+    commit_sha: Option<&'static str>,
     system_language: Option<String>,
     config: Config,
     config_path: PathBuf,
@@ -93,6 +95,8 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     };
     Ok(Bootstrap {
         app_version: updater::CURRENT_VERSION.to_owned(),
+        build_id: env!("VODKA_BUILD_ID"),
+        commit_sha: option_env!("VODKA_COMMIT_SHA"),
         system_language: config::system_language(),
         config,
         config_path: state.base.join("launcher-config.json"),
@@ -109,8 +113,19 @@ fn hardware_info() -> hardware::Hardware {
 }
 
 #[tauri::command]
-fn check_path(key: String, path: PathBuf) -> Reply<()> {
-    reply(validate_path(&key, &path))
+fn check_path(state: State<'_, Launcher>, key: String, path: PathBuf) -> Reply<Option<&'static str>> {
+    reply((|| {
+        validate_path(&key, &path)?;
+        let private = match key.as_str() {
+            "dataDir" => path == state.base.join("data"),
+            "cacheDir" => path == state.base.join("cache"),
+            "bindings" => path.as_os_str().is_empty() || path == state.base.join("data").join("bindings.ini"),
+            _ => true,
+        };
+        Ok((!private).then_some(
+            "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.",
+        ))
+    })())
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last
@@ -493,7 +508,30 @@ fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) 
     if state.runner.busy() {
         return Err("Stop the current operation before importing saves.".into());
     }
+    reply(config::private_target(&state.base, Path::new("data/7952987A/saves")))?;
+    if data_dir != state.base.join("data") {
+        return Err(format!("Select the default Optimized data folder before importing: {}", state.base.join("data").display()));
+    }
     reply(save_import::import_saves(&source, &data_dir))
+}
+
+#[tauri::command]
+async fn import_optimized_data(state: State<'_, Launcher>, kind: String, source: PathBuf) -> Reply<String> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, _settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        if state.runner.busy() {
+            return Err("Stop the current operation before importing data.".into());
+        }
+        reply(if kind == "cache" {
+            save_import::import_cache(&source, &state.base)
+        } else {
+            save_import::import_preferences(&kind, &source, &state.base)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -646,20 +684,21 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
-            let legacy = Path::new("F:/UserData/larp-launcher");
             let portable = std::env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| portable_directory(dir));
-            let base = if let Some(dir) = portable {
-                dir
-            } else if use_legacy_directory(legacy, cfg!(debug_assertions)) {
-                legacy.to_owned()
-            } else {
-                app.path().app_config_dir()?
+                .and_then(|exe| exe.parent().and_then(portable_directory));
+            let base = match portable {
+                Some(dir) => dir,
+                None => app.path().app_local_data_dir()?,
             };
-            let webview_data = base.join("webview");
+            for name in [
+                "launcher-config.json", "logs/launcher.log", "data/bindings.ini",
+                "data/7952987A/settings.ini", "data/7952987A/saves",
+                "data/7952987A/crashes.log", "cache/shaders",
+            ] {
+                config::private_target(&base, Path::new(name))?;
+            }
+            let webview_data = config::private_target(&base, Path::new("webview"))?;
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher::new(base));
             let window = &app.config().app.windows[0];
@@ -713,45 +752,25 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            import_optimized_data,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");
 }
 
-// Preserve existing installations without selecting a developer-specific drive
-// on a new player's PC just because a folder happens to exist there.
-fn use_legacy_directory(dir: &Path, debug: bool) -> bool {
-    dir.join("launcher-config.json").is_file() || (debug && dir.parent().is_some_and(Path::is_dir))
+fn portable_directory(dir: &Path) -> Option<PathBuf> {
+    let marker = dir.join("vodka-optimized-portable.txt");
+    (fs::symlink_metadata(marker).is_ok_and(|meta| meta.file_type().is_file()))
+        .then(|| dir.join("vodka-optimized-state"))
 }
 
 #[test]
-fn release_only_reuses_an_existing_legacy_configuration() {
-    let tmp = tempfile::tempdir().unwrap();
-    let old = tmp.path().join("larp-launcher");
-    assert!(use_legacy_directory(&old, true));
-    assert!(!use_legacy_directory(&old, false));
-    fs::create_dir(&old).unwrap();
-    assert!(!use_legacy_directory(&old, false));
-    fs::write(old.join("launcher-config.json"), b"{}").unwrap();
-    assert!(use_legacy_directory(&old, false));
-}
-
-fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
-}
-
-#[test]
-fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
+fn portable_mode_ignores_original_vodka_markers_and_config() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    assert!(!portable_directory(dir));
-    let marker = dir.join("vodka-portable.txt");
-    fs::write(&marker, b"").unwrap();
-    assert!(portable_directory(dir));
-    assert!(!dir.join("launcher-config.json").exists());
-    fs::remove_file(&marker).unwrap();
-    fs::create_dir(&marker).unwrap();
-    assert!(!portable_directory(dir));
+    fs::write(dir.join("vodka-portable.txt"), b"").unwrap();
     fs::write(dir.join("launcher-config.json"), b"{}").unwrap();
-    assert!(portable_directory(dir));
+    assert!(portable_directory(dir).is_none());
+    fs::write(dir.join("vodka-optimized-portable.txt"), b"").unwrap();
+    assert_eq!(portable_directory(dir), Some(dir.join("vodka-optimized-state")));
 }

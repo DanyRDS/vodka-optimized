@@ -1,6 +1,19 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Import from VODKA or LarpCity": "Importer depuis VODKA ou LarpCity",
+  "Looking for saves…": "Recherche des sauvegardes…",
+  "Choose the original installation or its data folder to find saves.": "Choisissez l’installation d’origine ou son dossier de données pour trouver les sauvegardes.",
+  "Select a compatible cache folder": "Sélectionner un dossier de cache compatible",
+  "Select the settings file to copy": "Sélectionner le fichier de paramètres à copier",
+  "Select your original VODKA or LarpCity folder": "Sélectionner le dossier VODKA ou LarpCity d’origine",
+  "Copy Settings.ini": "Copier Settings.ini",
+  "Copy Bindings.ini": "Copier Bindings.ini",
+  "Copy launcher preferences": "Copier les préférences du lanceur",
+  "Copy compatible cache": "Copier le cache compatible",
+  "Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?": "Copiez uniquement un cache issu d’une version compatible de VODKA utilisant le même GPU, le même pilote et les mêmes paramètres de rendu. Continuer ?",
+  "Copy launcher preferences, preserve your paths and back up the current configuration?": "Copier les préférences du lanceur, conserver vos chemins et sauvegarder la configuration actuelle ?",
+  "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.": "Optimized lira et écrira à cet emplacement. Si VODKA d’origine l’utilise aussi, les deux versions peuvent modifier les mêmes fichiers. Utilisez le chemin Optimized par défaut ou importez une copie.",
   "Automatic controller layout": "Configuration automatique de la manette",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "Adapte les touches du clavier à pied à la configuration de la manette dans le jeu. Désactivez cette option pour utiliser directement vos raccourcis.",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "Les commandes ont été modifiées sur le disque. Votre modification n’a pas été enregistrée. Rechargez les commandes et réessayez.",
