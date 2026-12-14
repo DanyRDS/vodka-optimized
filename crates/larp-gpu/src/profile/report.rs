@@ -100,6 +100,10 @@ impl Session {
         }
     }
 
+    pub(super) fn has_usable_gpu(&self) -> bool {
+        self.queues.iter().any(|queue| queue.duration.count != 0)
+    }
+
     pub(super) fn add(&mut self, event: Event) {
         match event {
             Event::Frame { session, seq, now } if session == self.id => {

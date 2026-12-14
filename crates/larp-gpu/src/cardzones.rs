@@ -178,7 +178,7 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
-    _profile_slot: Option<QuerySlot>,
+    profile_slot: Option<QuerySlot>,
 }
 
 /// A place in a list where its work became another kind.
@@ -251,7 +251,7 @@ fn profiler_stamps() -> Option<Stamps> {
 }
 
 fn recycle_profiler_stamps(m: &mut Marks) {
-    if m.stamps.as_ref().is_some_and(|stamp| stamp._profile_slot.is_some()) {
+    if m.stamps.as_ref().is_some_and(|stamp| stamp.profile_slot.is_some()) {
         let mut free = PROFILE_FREE.lock().unwrap_or_else(|e| e.into_inner());
         free.extend(m.stamps.take());
     }
@@ -292,7 +292,7 @@ fn stamps(count: u32, limited: bool) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, _profile_slot: slot })
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, profile_slot: slot })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -773,7 +773,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     }
     // A title recording still references this resource. HostList::clear
     // returns it when the native list is released or reset after its fence.
-    if m.stamps.as_ref().is_some_and(|stamp| stamp._profile_slot.is_some()) {
+    if m.stamps.as_ref().is_some_and(|stamp| stamp.profile_slot.is_some()) {
         return;
     }
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {

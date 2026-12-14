@@ -104,6 +104,7 @@ pub(crate) fn status() -> Option<&'static str> {
         3 => "Saving",
         4 => "Saved",
         5 => "Save failed",
+        6 => "Saved without GPU samples",
         _ => "Ready",
     })
 }
@@ -203,7 +204,7 @@ impl Selection {
     ) {
         // Readback construction runs outside the short session accounting lock.
         let data = if self.selected && self.capture.open.load(Acquire) { read() } else { None };
-        self.capture.update(|c| {
+        let _ = self.capture.update(|c| {
             let Some(coverage) = c.queues.get_mut(queue) else { return };
             coverage.eligible_landed += 1;
             coverage.selected_landed += u64::from(self.selected);
@@ -426,10 +427,15 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
                 for event in receiver.try_iter().take(MAILBOX) {
                     done.add(event);
                 }
+                let no_gpu = options.mode == Mode::Advanced && !done.has_usable_gpu();
                 match done.save(&root, &metadata, options, now, toggle, counters) {
                     Ok(()) => {
-                        PHASE.store(4, Relaxed);
-                        tracing::info!("performance benchmark saved in the Optimized profile");
+                        PHASE.store(if no_gpu { 6 } else { 4 }, Relaxed);
+                        if no_gpu {
+                            tracing::warn!("advanced benchmark saved without usable GPU samples; see gpu_sampling in summary.json");
+                        } else {
+                            tracing::info!("performance benchmark saved in the Optimized profile");
+                        }
                     }
                     Err(_) => {
                         PHASE.store(5, Relaxed);
