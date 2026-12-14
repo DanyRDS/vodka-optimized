@@ -1162,11 +1162,13 @@ struct LiveStore {
 }
 
 /// Explicit bindings override the same private data root used by the title.
-fn configured_path() -> anyhow::Result<PathBuf> {
+fn configured_path() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("LARP_MNK_BINDINGS").filter(|path| !path.is_empty()) {
         return Ok(PathBuf::from(path));
     }
-    Ok(larp_core::Config::load()?.data_dir.join("bindings.ini"))
+    larp_core::Config::load()
+        .map(|config| config.data_dir.join("bindings.ini"))
+        .map_err(|error| format!("{error:#}"))
 }
 
 fn controller_prompts(b: &Bindings) -> PromptMode {
