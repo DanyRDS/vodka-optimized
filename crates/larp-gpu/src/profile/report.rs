@@ -135,7 +135,7 @@ impl Session {
         mut self, root: &Path, metadata: &Metadata, options: Options, now: Instant,
         stopped_early: bool, counts: Counters,
     ) -> io::Result<()> {
-        let folder = private_folder(root)?;
+        let folder = private_folder(root).map_err(|e| io::Error::new(e.kind(), format!("opening the benchmark profile: {e}")))?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let name = format!("{stamp}-{}-{}", std::process::id(), self.id);
         let staging = folder.join(format!("{name}.partial"));
@@ -269,7 +269,7 @@ impl Session {
         self.analyze(&mut reasons, &stats, counts.lost == 0 && self.discarded_frames == 0)?;
         reasons.flush()?;
         drop((file, passes, hotspots, cpu, memory, header, reasons));
-        fs::rename(&staging, folder.join(name))
+        publish(&staging, &folder.join(name))
     }
 
     fn analyze(&self, out: &mut impl Write, stats: &FrameStats, frames_complete: bool) -> io::Result<()> {
@@ -383,7 +383,9 @@ fn private_folder(root: &Path) -> io::Result<PathBuf> {
         return Err(io::Error::other("invalid Optimized profile"));
     }
     let target = root.join("benchmarks");
-    for path in target.ancestors() {
+    // Only the Optimized profile and its output tree must be unlinked.
+    // Windows manages the ancestors of LocalAppData and may restrict access.
+    for path in [root, target.as_path()] {
         let info = match fs::symlink_metadata(path) {
             Ok(info) => info,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -402,6 +404,20 @@ fn private_folder(root: &Path) -> io::Result<PathBuf> {
     }
     fs::create_dir_all(&target)?;
     Ok(target)
+}
+
+fn publish(staging: &Path, output: &Path) -> io::Result<()> {
+    for _ in 0..8 {
+        match fs::rename(staging, output) {
+            Ok(()) => return Ok(()),
+            // A scanner can briefly hold a newly written file on Windows.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fs::rename(staging, output).map_err(|e| io::Error::new(e.kind(), format!("publishing the benchmark: {e}")))
 }
 
 fn optional(n: Option<u64>, missing: &str) -> String {
