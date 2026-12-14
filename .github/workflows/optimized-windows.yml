@@ -1,0 +1,126 @@
+name: VODKA Optimized portable Windows build
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optimized-windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    env:
+      PNPM_VERSION: '11.21.0'
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Set up pnpm
+        id: pnpm
+        working-directory: launcher
+        run: |
+          npm install --global "pnpm@$env:PNPM_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm installation failed.' }
+          $store = pnpm store path
+          if ($LASTEXITCODE -ne 0 -or -not $store) { throw 'Could not locate the pnpm store.' }
+          "store=$store" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        name: Cache pnpm dependencies
+        with:
+          path: ${{ steps.pnpm.outputs.store }}
+          key: pnpm-windows-x64-node24-${{ env.PNPM_VERSION }}-${{ hashFiles('launcher/pnpm-lock.yaml') }}
+      - name: Set up pinned Rust and Windows SDK DXC
+        id: tools
+        env:
+          BUILD_INPUTS: ${{ hashFiles('rust-toolchain.toml', '**/Cargo.toml', 'Cargo.lock', 'launcher/src-tauri/Cargo.lock', '.cargo/config*', 'launcher/pnpm-lock.yaml', 'scripts/build-release.ps1', '.github/workflows/optimized-windows.yml') }}
+        run: |
+          # Rustup honors the checkout's toolchain, components and targets.
+          rustc -Vv
+          if ($LASTEXITCODE -ne 0) { throw 'Could not activate rust-toolchain.toml.' }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $dxc) { throw 'DXC was not found in the runner Windows SDK.' }
+          "DXC=$dxc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "cache=optimized-windows-v1-$env:ImageVersion-$((Get-FileHash -LiteralPath $dxc).Hash)-$env:BUILD_INPUTS" |
+            Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        name: Cache Cargo downloads
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-download-windows-v1-${{ hashFiles('Cargo.lock', 'launcher/src-tauri/Cargo.lock') }}
+      - uses: actions/cache@v4
+        name: Cache Cargo build outputs
+        with:
+          path: target
+          key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
+          restore-keys: |
+            ${{ steps.tools.outputs.cache }}-
+      - name: Build and verify the portable package
+        id: package
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          .\scripts\build-release.ps1 -SkipInstaller -IncludeD3D12Runtime
+          $sha = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA) { throw 'Unexpected checkout SHA.' }
+          $version = (Get-Content -Raw launcher/package.json | ConvertFrom-Json).version
+          $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes(
+            (Resolve-Path -LiteralPath 'dist/vodka-win64/vodka.exe').Path))
+          $stamp = [regex]::Match($binary, "VODKA-BUILD-ID:($($sha.Substring(0,12))-\d{14});")
+          if (-not $stamp.Success) { throw 'Portable executable is missing the expected build ID.' }
+          $buildId = $stamp.Groups[1].Value
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath 'dist/vodka-win64.zip').Hash.ToLowerInvariant()
+          if ((Get-Content -Raw -LiteralPath 'dist/SHA256SUMS.txt').Trim() -cne "$digest  vodka-win64.zip") {
+            throw 'The portable ZIP does not match SHA256SUMS.txt.'
+          }
+          [ordered]@{
+            version = $version
+            commitSha = $sha
+            buildId = $buildId
+            headSha = $env:PR_HEAD_SHA
+            runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT
+          } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath 'dist/BUILD-INFO.json'
+          "artifact=vodka-optimized-v$version-windows-x64-$buildId-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" |
+            Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+          @(
+            '### VODKA Optimized portable Windows build'
+            "- Version $version"
+            "- Commit $sha"
+            "- Build ID $buildId"
+            "- ZIP SHA-256 $digest"
+          ) | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        name: Upload Windows portable artifact
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: |
+            dist/vodka-win64.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.json
+          if-no-files-found: error
+          compression-level: 0

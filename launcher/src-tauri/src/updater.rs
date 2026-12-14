@@ -251,13 +251,14 @@ fn allowed_update_url(url: &str) -> bool {
     )
 }
 
-fn http_client(timeout: Duration) -> Result<Client> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
-        .build()
-        .context("Creating HTTP client for updater")
+fn http_client(_timeout: Duration) -> Result<Client> {
+    // Optimized test builds are distributed through Actions artifacts.
+    bail!("In-app updates are disabled for VODKA Optimized test builds")
+}
+
+#[test]
+fn optimized_build_cannot_create_a_release_http_client() {
+    assert!(http_client(Duration::from_secs(1)).is_err());
 }
 
 /// The old launcher can still be running when the new one starts. Retry

@@ -1,4 +1,6 @@
-# VODKA
+# VODKA Optimized
+
+VODKA Optimized is a performance-focused fork of VODKA 0.7.1.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
@@ -10,7 +12,6 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 - Chat, help and news: [VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)
 - Support development: [Ko-fi](https://ko-fi.com/skuza)
-- Mirror (code and releases, used by the launcher when GitHub is down): [git.gtahub.st/skuza/vodka](https://git.gtahub.st/skuza/vodka)
 
 ## Requirements
 
@@ -22,9 +23,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Quick start
 
-For a per-user Windows installation, download `VODKA-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash using `Get-FileHash -Algorithm SHA256 .\VODKA-Setup.exe` before running it. Choose a dedicated VODKA folder.
-
-For a portable installation, download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
+Open [Actions → VODKA Optimized portable Windows build](https://github.com/DanyRDS/vodka-optimized/actions/workflows/optimized-windows.yml) and download the artifact from a successful run. The artifact includes `vodka-win64.zip`, `SHA256SUMS.txt` and `BUILD-INFO.json` with the version, tested commit and build ID. Compare the listed hash with `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the verified ZIP to a dedicated writable folder outside the game directory. The CI ZIP includes Microsoft's Direct3D 12 Agility SDK. Optional GPU and controller runtimes are available in the launcher.
 
 To keep launcher settings beside the executable, create an empty file named `vodka-portable.txt` next to `vodka-launcher.exe` before first launch. Existing saves and settings stay where they are.
 
@@ -42,7 +41,7 @@ Keep `vodka-launcher.exe` beside `vodka.exe`. Start on **Play**, choose your gam
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
-**Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the VODKA launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
+Install or roll back Optimized builds by downloading and verifying the corresponding Actions artifact. In-app updates and previous-version downloads are disabled in Optimized builds.
 
 ### First-person camera
 
