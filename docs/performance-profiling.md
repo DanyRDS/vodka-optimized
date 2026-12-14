@@ -30,19 +30,21 @@ GPU marks group adjacent activity by kind or pipeline. A timed interval can incl
 
 ## Report files
 
-The schema version is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. A temporary `.partial` directory is published by rename after all files have been written. A forcibly terminated process can leave no report or an incomplete temporary directory.
+The schema version is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. A temporary `.partial` directory is published by rename after all files have been flushed and closed. A forcibly terminated process can leave no report or an incomplete temporary directory.
 
 | File | Contents |
 | --- | --- |
 | `summary.json` | Build identity, game version when recognized, CPU/GPU, configured rendering hints, duration, frame-time statistics, sampled RAM/VRAM peaks, timestamp frequencies and observation counts |
 | `frames.csv` | Contiguous rendered intervals with sequence, elapsed seconds and frame milliseconds |
 | `gpu-passes.csv` | Aggregated mark categories per queue, with number of samples, summed, mean and longest span |
-| `shader-hotspots.csv` | Top 100 identified pipeline groups per queue, marked Top 20, with shader identities, RT binding evidence and measured queue share |
+| `shader-hotspots.csv` | Top 100 identified pipeline groups per queue, plus a separate RT-binding ranking, marked Top 20, with shader identities, RT binding evidence and measured queue share |
 | `cpu-timing.csv` | One-second submission preparation and wait averages, uploaded title bytes and queued-work estimate |
 | `memory.csv` | DXGI local budget and usage, process working set, internal pool accounting, free heap bytes and streaming pressure |
 | `bottlenecks.json` | Findings with evidence and confidence or insufficient-data explanations |
 
 Frame time is elapsed wall time between adjacent title meter frames. Gaps with lost samples are excluded from percentiles. Average rendered FPS is 1000 divided by the arithmetic mean frame time in milliseconds. Median FPS is 1000 divided by median frame time. Percentiles linearly interpolate between adjacent sorted samples at index `(n−1) × p`. The 1% low and 0.1% low invert the mean of the slowest ceiling of 1% and 0.1% of frame intervals. They are distinct from inverse P99 and P99.9. A long frame exceeds 50 ms. Peaks are maxima of sampled windows. Pipeline share divides summed measured spans by all valid measured spans on that queue, independently of the interval union.
+
+The analyzer reports low-confidence candidates only where signals agree. Near-budget VRAM needs recurring streaming pressure. CPU and GPU candidates need at least three windows of queue occupancy, submission preparation and CPU-side GPU waits. A pacing candidate also needs a requested numeric cap and tightly clustered measured frame times.
 
 The recorder counts full mailboxes, invalid timings, missing frame intervals, full query lists, allocation failures and recorded versus landed lists. The landed fraction measures sampled recordings only relative to eligible marked recordings. It does not measure the percentage of GPU commands or render time observed. Streamline's reported extra frames have their own counter when available. A generated-frame count for other providers cannot be inferred by multiplying rendered FPS.
 
@@ -52,7 +54,7 @@ DXGI budget and usage are OS measurements. Pool bytes and free heap bytes are in
 
 | Instrument | Availability and purpose |
 | --- | --- |
-| `LARP_CARD_TIMES`, F9, card zones and frame waits | Normal Windows release. Upstream clock and frame-wait reports provide GPU queue spans and additional context. |
+| `LARP_CARD_TIMES`, F9, card zones and frame waits | Normal Windows release. `perf_flags.rs` contains independent runtime experiment switches, which the recorder leaves untouched. Upstream clock and frame-wait reports provide GPU queue spans and additional context. |
 | `LARP_THIN_TRACE_MS` | Normal release. Slow submission/recording diagnostics, not a frame CPU utilization measure. |
 | Tracy | Cargo feature `tracy`. See the existing submit zones, descriptor/pipeline instrumentation, queue waits and render worker zones. Analyze per-thread timing and contention there rather than summing elapsed worker times. |
 | GPU Replay | Cargo feature `replay`. Use [GPU Replay](gpu-replay.md) for supported workloads and controlled shader comparisons. Replay can hold game-derived captures. Keep them outside the repository. |

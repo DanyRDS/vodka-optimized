@@ -71,8 +71,8 @@ impl Queue {
         Some(ticks as f64 * 1000.0 / hz as f64)
     }
 
-    fn rank(&self) -> Vec<(&Label, &Aggregate)> {
-        let mut rows: Vec<_> = self.labels.iter().collect();
+    fn rank(&self, rt_only: bool) -> Vec<(&Label, &Aggregate)> {
+        let mut rows: Vec<_> = self.labels.iter().filter(|(label, _)| !rt_only || label.rt_evidence).collect();
         rows.sort_by(|(a, x), (b, y)| y.ms.total_cmp(&x.ms).then(a.cmp(b)));
         rows.truncate(100);
         rows
@@ -152,22 +152,27 @@ impl Session {
         let mut passes = output("gpu-passes.csv")?;
         let mut hotspots = output("shader-hotspots.csv")?;
         writeln!(passes, "queue,category,samples,total_ms,mean_sample_ms,max_sample_ms")?;
-        writeln!(hotspots, "queue,rank,top20,operation,pipeline_id,shader_stage_hash_origin,rt_binding_evidence,calls,samples,total_ms,mean_sample_ms,max_sample_ms,share_of_measured_queue_percent,dispatch_groups,shader_stage_ms")?;
+        writeln!(hotspots, "queue,ranking,rank,top20,operation,pipeline_id,shader_stage_hash_origin,rt_binding_evidence,calls,samples,total_ms,mean_sample_ms,max_sample_ms,share_of_measured_queue_percent,dispatch_groups,shader_stage_ms")?;
         let queues = ["direct", "compute"];
         for (name, queue) in queues.into_iter().zip(&self.queues) {
             for (category, stats) in &queue.categories {
                 writeln!(passes, "{name},{},{},{:.6},{:.6},{:.6}",
                     csv(category), stats.count, stats.ms, stats.ms / stats.count as f64, stats.max)?;
             }
-            for (index, (label, stats)) in queue.rank().into_iter().enumerate() {
-                let share = if queue.duration.ms > 0.0 {
-                    Some(100.0 * stats.ms / queue.duration.ms)
-                } else { None };
-                writeln!(hotspots, "{name},{},{},{},{},{},{},,{},{:.6},{:.6},{:.6},{},,",
-                    index + 1, index < 20, csv(label.category), label.pipeline.unwrap_or_default(),
-                    csv(label.shaders.as_deref().unwrap_or_default()), label.rt_evidence, stats.count, stats.ms,
-                    stats.ms / stats.count as f64, stats.max, float(share, ""))?;
-            }
+            let write_rank = |file: &mut BufWriter<File>, group: &str, ranked: Vec<(&Label, &Aggregate)>| -> io::Result<()> {
+                for (index, (label, stats)) in ranked.into_iter().enumerate() {
+                    let share = if queue.duration.ms > 0.0 {
+                        Some(100.0 * stats.ms / queue.duration.ms)
+                    } else { None };
+                    writeln!(file, "{name},{group},{},{},{},{},{},{},,{},{:.6},{:.6},{:.6},{},,",
+                        index + 1, index < 20, csv(label.category), label.pipeline.unwrap_or_default(),
+                        csv(label.shaders.as_deref().unwrap_or_default()), label.rt_evidence, stats.count, stats.ms,
+                        stats.ms / stats.count as f64, stats.max, float(share, ""))?;
+                }
+                Ok(())
+            };
+            write_rank(&mut hotspots, "all", queue.rank(false))?;
+            write_rank(&mut hotspots, "rt-binding", queue.rank(true))?;
         }
         passes.flush()?;
         hotspots.flush()?;
@@ -217,7 +222,7 @@ impl Session {
             json(metadata.upstream), json(metadata.build), string_or_null(metadata.commit))?;
         writeln!(header, "  \"game_version\": {}, \"console_preset\": {},",
             string_or_null(metadata.game), json(metadata.console))?;
-        let adapter = crate::host::host().and_then(|host| host.profile_adapter());
+        let adapter = if self.windows.is_empty() { None } else { crate::host::host().and_then(|host| host.profile_adapter()) };
         let (cpu, ram) = machine();
         writeln!(header, "  \"gpu\": {}, \"cpu\": {}, \"driver\": null, \"installed_ram_bytes\": {}, \"dedicated_vram_bytes\": {},",
             string_or_null(adapter.as_ref().map(|(name, _)| name.as_str())),
@@ -236,8 +241,8 @@ impl Session {
             display.map_or_else(|| "null".into(), |[_,_,w,h]| format!("[{w},{h}]")))?;
         writeln!(header, "  \"duration_seconds\": {duration:.6}, \"warmup_seconds\": {}, \"stopped_early\": {stopped_early},",
             options.warmup.as_secs())?;
-        writeln!(header, "  \"rendered_frame_intervals\": {}, \"generated_frames_reported_by_streamline\": {},",
-            stats.count, optional(counts.generated, "null"))?;
+        writeln!(header, "  \"rendered_frames_seen\": {}, \"rendered_frame_intervals\": {}, \"generated_frames_reported_by_streamline\": {},",
+            counts.rendered, stats.count, optional(counts.generated, "null"))?;
         writeln!(header, "  \"missing_frame_intervals\": {}, \"messages_lost\": {}, \"unavailable_gpu_samples\": {},",
             self.discarded_frames, counts.lost, self.unavailable_gpu)?;
         writeln!(header, "  \"profile_data_incomplete\": {}, \"sampled_gpu_covers_all_work\": false,",
@@ -258,24 +263,47 @@ impl Session {
         header.flush()?;
 
         let mut reasons = output("bottlenecks.json")?;
-        self.analyze(&mut reasons)?;
+        self.analyze(&mut reasons, &stats, counts.lost == 0 && self.discarded_frames == 0)?;
         reasons.flush()?;
+        drop((file, passes, hotspots, cpu, memory, header, reasons));
         fs::rename(&staging, folder.join(name))
     }
 
-    fn analyze(&self, out: &mut impl Write) -> io::Result<()> {
+    fn analyze(&self, out: &mut impl Write, stats: &FrameStats, frames_complete: bool) -> io::Result<()> {
         let near = self.windows.iter().filter(|(_, m)| {
             m.usage.zip(m.budget).is_some_and(|(usage, budget)| budget > 0 && usage as f64 / budget as f64 >= 0.95)
                 && m.pressure > 0
         }).count();
+        let median = stats.percentile(0.5).filter(|_| frames_complete && stats.count >= 120 && self.windows.len() >= 3);
+        let busy = weighted(&self.windows, |w| w.queued_busy);
+        let prep = weighted(&self.windows, |w| Some(w.prep_ms));
+        let wait = weighted(&self.windows, |w| Some(w.wait_ms));
+        let consistent = median.zip(busy).zip(prep.zip(wait));
+        let gpu = consistent.is_some_and(|((ms, busy), (prep, wait))| {
+            busy >= 95.0 && prep < ms * 0.25 && wait > ms * 0.25 && near == 0
+        });
+        let cpu = consistent.is_some_and(|((ms, busy), (prep, wait))| {
+            busy <= 75.0 && prep > ms * 0.50 && wait < ms * 0.15 && near == 0
+        });
+        let cap = std::env::var("LARP_FRAME_RATE").ok().and_then(|value| value.parse::<u32>().ok()).filter(|&n| n > 0);
+        let paced = consistent.zip(cap).is_some_and(|(((ms, busy), (prep, _)), cap)| {
+            (1000.0 / ms / f64::from(cap) - 1.0).abs() < 0.03 && busy < 80.0 && prep < ms * 0.50
+                && stats.percentile(0.95).is_some_and(|p95| p95 < ms * 1.10)
+        });
         writeln!(out, "{{\"schema_version\":{SCHEMA},\"findings\":[")?;
         let rows = [
             ("VRAM-bound", if near >= 3 { "low" } else { "insufficient" },
                 if near >= 3 { "At least three sampled windows had both near-budget DXGI usage and streaming pressure. Check for a change in frame times when reducing memory demand." }
                 else { "No sustained combination of near-budget DXGI usage and streaming pressure was measured." }),
-            ("GPU-bound", "insufficient", "Queued-work occupancy and sampled queue spans do not establish hardware utilization or the frame critical path."),
-            ("CPU-bound", "insufficient", "Submission measurements cover only part of CPU execution."),
-            ("frame-rate-limited", "insufficient", "The requested cap or VSync does not establish the effective pacing decision."),
+            ("GPU-bound", if gpu { "low" } else { "insufficient" },
+                if gpu { "Queues nearly always had work, submission preparation was a small part of a frame, and the CPU spent time waiting for the GPU. Validate with a lower internal resolution." }
+                else { "Queued work, CPU preparation and waits do not jointly support this hypothesis." }),
+            ("CPU-bound", if cpu { "low" } else { "insufficient" },
+                if cpu { "Submission preparation was large while queue occupancy and CPU-side GPU waits were low. Inspect per-thread zones to confirm the critical path." }
+                else { "CPU preparation, queue occupancy and waits do not jointly support this hypothesis." }),
+            ("frame-rate-limited", if paced { "low" } else { "insufficient" },
+                if paced { "The median tracks the requested cap, frame times are clustered and the observed submission cost leaves headroom. Repeat with a different cap to confirm." }
+                else { "No confirmed pacing decision or consistent match to the requested cap was observed." }),
             ("shader compilation", "insufficient", "Correlate pipeline and shader zones with long frames in Tracy."),
             ("streaming", "insufficient", "Pressure and copied bytes do not measure the streaming critical path."),
             ("synchronization", "insufficient", "CPU-side waits do not identify a GPU or cross-thread dependency without a timeline."),
@@ -479,7 +507,7 @@ mod tests {
         assert_eq!(compute.union_ms(), Some(30.0));
         assert!(!direct.add(0, span(50, 60, 3)));
         assert!(!direct.add(1000, span(60, 50, 3)));
-        assert_eq!(direct.rank()[0].0.pipeline, Some(1));
+        assert_eq!(direct.rank(false)[0].0.pipeline, Some(1));
     }
 
     #[test]
@@ -502,10 +530,35 @@ mod tests {
         }
         assert!(!queue.add(1000, span(10, 20, u64::MAX)));
         assert_eq!(queue.labels.len(), MAX_LABELS);
-        assert_eq!(queue.rank().len(), 100);
+        assert_eq!(queue.rank(false).len(), 100);
         let (tx, _rx) = mpsc::sync_channel(1);
         assert!(tx.try_send(Event::Wake).is_ok());
         assert!(matches!(tx.try_send(Event::Wake), Err(TrySendError::Full(_))));
+    }
+
+    #[test]
+    fn empty_early_stop_exports_versioned_missing_values_and_csv_headers() {
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let temp = std::env::temp_dir().join(format!("vodka-profiler-test-{}-{suffix}", std::process::id()));
+        let root = temp.join("app.danyrds.vodka.optimized");
+        let start = Instant::now();
+        let options = Options {
+            mode: Mode::Advanced, duration: Duration::from_secs(30), warmup: Duration::ZERO, every: 4,
+        };
+        let build = Metadata { upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x" };
+        Session::new(1, start).save(&root, &build, options, start, true, Counters::default()).unwrap();
+        let folder = fs::read_dir(root.join("benchmarks")).unwrap().next().unwrap().unwrap().path();
+        let summary = fs::read_to_string(folder.join("summary.json")).unwrap();
+        assert!(summary.contains("\"schema_version\": 1"));
+        assert!(summary.contains("\"stopped_early\": true"));
+        assert!(summary.contains("\"profile_data_incomplete\": true"));
+        assert!(summary.contains("\"average_rendered_fps\": null"));
+        assert!(summary.contains("\"copy\": null"));
+        assert_eq!(fs::read_to_string(folder.join("frames.csv")).unwrap().trim(),
+            "rendered_sequence,elapsed_seconds,frame_time_ms");
+        assert!(folder.join("bottlenecks.json").is_file());
+        assert!(folder.join("shader-hotspots.csv").is_file());
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

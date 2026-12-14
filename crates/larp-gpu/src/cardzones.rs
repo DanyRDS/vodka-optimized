@@ -341,7 +341,7 @@ fn marked(
             m.stamps = stamps(limit() as u32 + 2, !legacy);
             m.on = m.stamps.is_some();
             if !m.on && m.session != 0 {
-                profile::missed_query();
+                profile::missed_query(m.session);
             }
         }
     }
@@ -352,7 +352,7 @@ fn marked(
         FULL.fetch_add(1, Ordering::Relaxed);
         m.overflow = true;
         if m.session != 0 {
-            profile::full_mark();
+            profile::full_mark(m.session);
         }
         return;
     }

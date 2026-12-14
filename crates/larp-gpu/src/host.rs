@@ -1278,6 +1278,8 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// per queue waits for the newest signal on it and notes the moment the
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
+static PROFILE_CARD_CLOCK_READY: AtomicBool = AtomicBool::new(false);
+
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Of the thread that holds the submission lock: the microseconds it has
@@ -7895,9 +7897,11 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
+            let mut watcher_ready = true;
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
+                    watcher_ready = false;
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
@@ -7905,6 +7909,7 @@ impl Host {
                     tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
                 }
             }
+            PROFILE_CARD_CLOCK_READY.store(watcher_ready, Ordering::Release);
         });
         Some(clock)
     }
@@ -15477,7 +15482,7 @@ impl Meter {
                 prep_ms: cpu,
                 wait_ms: gpu,
                 copied_bytes: prep[1],
-                queued_busy: Some(busy),
+                queued_busy: PROFILE_CARD_CLOCK_READY.load(Ordering::Acquire).then_some(busy),
                 dimensions: crate::dlss::dispatch_sizes(),
             });
         }

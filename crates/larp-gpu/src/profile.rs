@@ -5,7 +5,7 @@ mod report;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -132,7 +132,7 @@ pub(crate) fn frame(now: Instant, foreground: impl FnOnce() -> bool) {
     } else if !down {
         runtime.down.store(false, Relaxed);
     }
-    let session = SESSION.load(Relaxed);
+    let session = SESSION.load(Acquire);
     if session != 0 {
         let seq = FRAME.fetch_add(1, Relaxed);
         offer(Event::Frame { session, seq, now });
@@ -140,18 +140,18 @@ pub(crate) fn frame(now: Instant, foreground: impl FnOnce() -> bool) {
 }
 
 pub(crate) fn generated(count: u64) {
-    if SESSION.load(Relaxed) != 0 {
+    if SESSION.load(Acquire) != 0 {
         GENERATED_KNOWN.store(true, Relaxed);
         GENERATED.fetch_add(count, Relaxed);
     }
 }
 
 pub(crate) fn recording() -> bool {
-    SESSION.load(Relaxed) != 0
+    SESSION.load(Acquire) != 0
 }
 
 pub(crate) fn gpu_session() -> u64 {
-    if advanced() { SESSION.load(Relaxed) } else { 0 }
+    if advanced() { SESSION.load(Acquire) } else { 0 }
 }
 
 /// Called once when a recording first reaches an existing card zone.
@@ -179,8 +179,12 @@ impl Drop for QuerySlot {
     fn drop(&mut self) { HEAPS.fetch_sub(1, Relaxed); }
 }
 
-pub(crate) fn missed_query() { FAILED_QUERIES.fetch_add(1, Relaxed); }
-pub(crate) fn full_mark() { FULL_MARKS.fetch_add(1, Relaxed); }
+pub(crate) fn missed_query(session: u64) {
+    if SESSION.load(Acquire) == session { FAILED_QUERIES.fetch_add(1, Relaxed); }
+}
+pub(crate) fn full_mark(session: u64) {
+    if SESSION.load(Acquire) == session { FULL_MARKS.fetch_add(1, Relaxed); }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Label {
@@ -228,7 +232,7 @@ pub(crate) struct GpuSpan {
 }
 
 pub(crate) fn gpu(session: u64, queue: usize, hz: u64, spans: Vec<GpuSpan>, unavailable: usize) {
-    if session != 0 && SESSION.load(Relaxed) == session {
+    if session != 0 && SESSION.load(Acquire) == session {
         LANDED_LISTS.fetch_add(1, Relaxed);
         offer(Event::Gpu { session, queue, hz, spans, unavailable });
     }
@@ -268,7 +272,7 @@ fn working_set() -> Option<u64> {
 }
 
 pub(crate) fn window(values: Window) {
-    let session = SESSION.load(Relaxed);
+    let session = SESSION.load(Acquire);
     if session == 0 {
         return;
     }
@@ -312,6 +316,7 @@ struct Counters {
     full: u64,
     failed: u64,
     generated: Option<u64>,
+    rendered: u64,
 }
 
 impl Counters {
@@ -323,12 +328,13 @@ impl Counters {
             landed: LANDED_LISTS.load(Relaxed),
             full: FULL_MARKS.load(Relaxed),
             failed: FAILED_QUERIES.load(Relaxed),
+            rendered: FRAME.load(Relaxed),
             generated: GENERATED_KNOWN.load(Relaxed).then(|| GENERATED.load(Relaxed)),
         }
     }
 
     fn reset() {
-        for count in [&LOST, &SEEN_LISTS, &SAMPLED_LISTS, &LANDED_LISTS, &FULL_MARKS, &FAILED_QUERIES, &GENERATED] {
+        for count in [&FRAME, &LOST, &SEEN_LISTS, &SAMPLED_LISTS, &LANDED_LISTS, &FULL_MARKS, &FAILED_QUERIES, &GENERATED] {
             count.store(0, Relaxed);
         }
         GENERATED_KNOWN.store(false, Relaxed);
@@ -338,7 +344,8 @@ impl Counters {
 fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options: Options) {
     let (mut warm, mut active, mut id) = (None, None::<report::Session>, 0);
     loop {
-        let message = receiver.recv_timeout(Duration::from_millis(20));
+        let interval = if warm.is_none() && active.is_none() { 1000 } else { 20 };
+        let message = receiver.recv_timeout(Duration::from_millis(interval));
         let now = Instant::now();
         let toggle = TOGGLE.swap(false, Relaxed);
         if let Some(session) = active.as_mut() {
@@ -346,7 +353,7 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
                 session.add(event);
             }
             if toggle || now.duration_since(session.start) >= options.duration {
-                SESSION.store(0, Relaxed);
+                SESSION.store(0, Release);
                 PHASE.store(3, Relaxed);
                 let mut done = active.take().expect("active session");
                 // Already offered events may still be in the bounded mailbox.
@@ -378,8 +385,19 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
             id += 1;
             Counters::reset();
             active = Some(report::Session::new(id, now));
-            SESSION.store(id, Relaxed);
+            SESSION.store(id, Release);
             PHASE.store(2, Relaxed);
         }
     }
+}
+
+#[test]
+fn off_does_not_initialize_a_recorder() {
+    configure(Mode::Off, PathBuf::new(), Metadata {
+        upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x",
+    });
+    assert!(RUNTIME.get().is_none());
+    assert!(!advanced());
+    assert_eq!(gpu_session(), 0);
+    assert!(!recording());
 }
