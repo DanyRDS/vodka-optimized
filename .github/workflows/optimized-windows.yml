@@ -2,6 +2,11 @@ name: VODKA Optimized portable Windows build
 
 on:
   workflow_dispatch:
+    inputs:
+      profiler_tools:
+        description: Include Tracy and replay tools
+        type: boolean
+        default: false
   pull_request:
     types: [opened, synchronize, reopened]
 
@@ -48,6 +53,7 @@ jobs:
       - name: Set up pinned Rust and Windows SDK DXC
         id: tools
         env:
+          PROFILER_TOOLS: ${{ inputs.profiler_tools && 'diagnostic' || 'portable' }}
           BUILD_INPUTS: ${{ hashFiles('rust-toolchain.toml', '**/Cargo.toml', 'Cargo.lock', 'launcher/src-tauri/Cargo.lock', '.cargo/config*', 'launcher/pnpm-lock.yaml', 'scripts/build-release.ps1', '.github/workflows/optimized-windows.yml') }}
         run: |
           # Rustup honors the checkout's toolchain, components and targets.
@@ -62,7 +68,7 @@ jobs:
             Select-Object -First 1
           if (-not $dxc) { throw 'DXC was not found in the runner Windows SDK.' }
           "DXC=$dxc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
-          "cache=optimized-windows-v1-$env:ImageVersion-$((Get-FileHash -LiteralPath $dxc).Hash)-$env:BUILD_INPUTS" |
+          "cache=optimized-windows-v2-$env:PROFILER_TOOLS-$env:ImageVersion-$((Get-FileHash -LiteralPath $dxc).Hash)-$env:BUILD_INPUTS" |
             Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
       - uses: actions/cache@v4
         name: Cache Cargo downloads
@@ -82,9 +88,11 @@ jobs:
       - name: Build and verify the portable package
         id: package
         env:
+          PROFILER_TOOLS: ${{ inputs.profiler_tools && 'diagnostic' || 'portable' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          .\scripts\build-release.ps1 -SkipInstaller -IncludeD3D12Runtime
+          $profiler = $env:PROFILER_TOOLS -eq 'diagnostic'
+          .\scripts\build-release.ps1 -SkipInstaller -IncludeD3D12Runtime -ProfilerTools:$profiler
           $sha = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE -ne 0 -or $sha -cne $env:GITHUB_SHA) { throw 'Unexpected checkout SHA.' }
           $version = (Get-Content -Raw launcher/package.json | ConvertFrom-Json).version
@@ -99,13 +107,14 @@ jobs:
           }
           [ordered]@{
             version = $version
+            profilerTools = $profiler
             commitSha = $sha
             buildId = $buildId
             headSha = $env:PR_HEAD_SHA
             runId = $env:GITHUB_RUN_ID
             runAttempt = $env:GITHUB_RUN_ATTEMPT
           } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath 'dist/BUILD-INFO.json'
-          "artifact=vodka-optimized-v$version-windows-x64-$buildId-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" |
+          "artifact=vodka-optimized-v$version-windows-x64-$env:PROFILER_TOOLS-$buildId-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" |
             Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
           @(
             '### VODKA Optimized portable Windows build'

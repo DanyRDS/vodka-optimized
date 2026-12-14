@@ -391,6 +391,14 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
 
 // Both SR and RR call took() on success. This survives the periodic reset
 // of the DLSS diagnostics counters, including during a G-buffer probe.
+pub(crate) fn profile_taken() -> Option<bool> {
+    match LAST_TAKEN.load(Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 fn has_evaluated() -> bool {
     LAST_TAKEN.load(Relaxed) != 0
 }

@@ -8,6 +8,8 @@ the script checks that both executables carry that ID, so an executable left ove
 earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
 vodka.exe that way). It also refuses a checkout with uncommitted changes and versions that
 disagree between the launcher manifests and CHANGELOG.md.
+.PARAMETER ProfilerTools
+Includes the Tracy client and replay tools in a diagnostic build.
 .PARAMETER IncludeD3D12Runtime
 Bundles the verified Microsoft Direct3D 12 Agility SDK and its licenses in the Windows package.
 .PARAMETER TargetDir
@@ -31,6 +33,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
+    [switch]$ProfilerTools,
     [switch]$IncludeD3D12Runtime,
     [switch]$WithLinux,
     [switch]$AllowDirty,
@@ -198,6 +201,7 @@ if ($WithLinux) {
 $exe = Join-Path $TargetDir "$targetTriple\release\vodka.exe"
 $launcherExe = Join-Path $launcherTargetDir 'release\larp-launcher.exe'
 
+if ($SkipBuild -and $ProfilerTools) { throw 'ProfilerTools requires a fresh build.' }
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -240,6 +244,9 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
+    $profilerFeatures = @()
+    if ($ProfilerTools) { $profilerFeatures = @('--features', 'tracy,replay') }
+
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
@@ -249,7 +256,8 @@ if ($SkipBuild) {
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
         VODKA_BUILD_ID = $buildId
-    } { cargo build --release --locked -p larp --target $targetTriple }
+        VODKA_COMMIT_SHA = $commit
+    } { cargo build --release --locked -p larp --target $targetTriple @profilerFeatures }
 
     # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{

@@ -340,6 +340,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_XESS_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
+    "LARP_PROFILE",
+    "LARP_PROFILE_SECONDS",
     "LARP_OVERLAY_THEME",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
@@ -482,6 +484,13 @@ fn prepare_command_for_adapter(
             let _ = crate::bindings::create_defaults(&bindings);
         }
         child.env("LARP_MNK_BINDINGS", bindings);
+        // These keys are cleared for all managed children above. Restore an
+        // explicit parent override for Play, including its disabled value.
+        let profile_mode = std::env::var_os("LARP_PROFILE")
+            .unwrap_or_else(|| launch.profile_mode.as_str().into());
+        let profile_seconds = std::env::var_os("LARP_PROFILE_SECONDS")
+            .unwrap_or_else(|| launch.profile_seconds.to_string().into());
+        child.env("LARP_PROFILE", profile_mode).env("LARP_PROFILE_SECONDS", profile_seconds);
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
 

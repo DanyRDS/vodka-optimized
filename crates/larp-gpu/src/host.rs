@@ -1279,6 +1279,8 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+// The existing queue-occupancy sampler is usable only with both idle watchers.
+static PROFILE_CARD_CLOCK_READY: AtomicBool = AtomicBool::new(false);
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -7895,9 +7897,11 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
+            let mut watcher_ready = true;
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
+                    watcher_ready = false;
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
@@ -7905,6 +7909,7 @@ impl Host {
                     tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
                 }
             }
+            PROFILE_CARD_CLOCK_READY.store(watcher_ready, Ordering::Release);
         });
         Some(clock)
     }
@@ -10454,6 +10459,25 @@ impl Host {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
             Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
         }
+    }
+
+    pub(crate) fn profile_adapter(&self) -> Option<(String, u64)> {
+        // SAFETY: this reads immutable adapter information.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let end = desc.Description.iter().position(|&ch| ch == 0).unwrap_or(desc.Description.len());
+        Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64))
+    }
+
+    pub(crate) fn profile_driver_version(&self) -> Option<String> {
+        // SAFETY: DXGI exposes the active adapter's UMD package version for IDXGIDevice.
+        let version = unsafe { self.adapter.as_ref()?.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+        (version != 0).then(|| format!("{}.{}.{}.{}", version >> 48,
+            (version >> 32) & 0xffff, (version >> 16) & 0xffff, version & 0xffff))
+    }
+
+    pub(crate) fn profile_timestamp_hz(&self, queue: usize) -> Option<u64> {
+        // SAFETY: query the clock of the queue that ran this list.
+        unsafe { self.queues.get(queue)?.GetTimestampFrequency().ok() }.filter(|&hz| hz != 0)
     }
 
     /// Signals host queue `queue`'s fence behind what was sent to it: the
@@ -15323,6 +15347,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::list::thin_frame(now);
+        crate::profile::frame(now, || unsafe { GetForegroundWindow() == hwnd });
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -15454,7 +15479,21 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(busy, copy_mb);
+        if crate::profile::recording() {
+            crate::profile::window(crate::profile::Window {
+                now,
+                seconds: elapsed.as_secs_f64(),
+                frames: frames as u64,
+                prep_ms: cpu,
+                wait_ms: gpu,
+                copied_bytes: prep[1],
+                queued_busy: PROFILE_CARD_CLOCK_READY.load(Ordering::Acquire).then_some(busy),
+                dimensions: crate::dlss::dispatch_sizes(),
+                present_interval: None,
+            });
+        }
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
@@ -15969,6 +16008,7 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                crate::profile::present_interval(sync_interval);
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
@@ -16361,23 +16401,24 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
-    /// The card's memory as the system accounts it to this process, in
-    /// bytes: the budget and the use of the card's own memory, then of the
-    /// PC's memory shared with the card (where the system moves what does
-    /// not fit on the card).
-    pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+    fn video_segment(&self, segment: DXGI_MEMORY_SEGMENT_GROUP) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO> {
         let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: this read-only query fills our structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, segment, &mut info) }.ok()?;
+        Some(info)
+    }
+
+    pub(crate) fn profile_video_memory(&self) -> [Option<(u64, u64)>; 2] {
+        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL]
+            .map(|segment| self.video_segment(segment).map(|info| (info.Budget, info.CurrentUsage)))
+    }
+
+    /// The card's memory as the system accounts it to this process, in
+    /// bytes: local budget and usage, then non-local budget and usage.
+    pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        let own = self.video_segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+        let shared = self.video_segment(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with

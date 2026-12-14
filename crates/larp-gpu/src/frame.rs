@@ -83,6 +83,12 @@ static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
 });
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// Observe the actual timer selected by the frame pacing hooks.
+pub(crate) fn profile_interval_us() -> Option<u64> {
+    let clock = CLOCK.try_lock().ok()?;
+    clock.timer.as_ref().map(|timer| timer.interval.as_micros() as u64)
+}
+
 /// Remember the effective setting at boot without starting the title's clock.
 pub fn configure_fps(fps: Option<u32>) {
     clock().configured_fps = fps;

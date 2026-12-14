@@ -702,9 +702,15 @@ fn recording_opt_in(value: Option<&str>) -> bool {
 /// Opt-in pending timing on this runtime. Adapted from ka1qux/clancy-larp
 /// 9be9ccf (GPL-3.0-or-later). Here list resets can be replayed by helpers,
 /// so the runner scopes the boost to the title's actual render phases.
+static RECORDING_PRIORITY: OnceLock<bool> = OnceLock::new();
+
+/// Observe the enabled policy only after the title's recording hook reads it.
+pub fn recording_priority_observed() -> Option<bool> {
+    RECORDING_PRIORITY.get().copied()
+}
+
 pub fn recording_priority_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| recording_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
+    *RECORDING_PRIORITY.get_or_init(|| recording_opt_in(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref()))
 }
 
 /// Preserve the title's priority cap and any priority change during a phase.

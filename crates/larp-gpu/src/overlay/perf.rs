@@ -94,6 +94,7 @@ pub(crate) fn presented() {
 /// frame generation adds to it.
 pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
+    crate::profile::generated(n);
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -746,6 +747,9 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if let Some(status) = crate::profile::status() {
+                rows.push(line("Benchmark", status, Tone::Value));
+            }
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }

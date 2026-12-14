@@ -20,8 +20,13 @@ fn requested(raw: Option<&str>) -> bool {
     })
 }
 
+static ON: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn observed() -> Option<bool> {
+    ON.get().copied()
+}
+
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
 }
 

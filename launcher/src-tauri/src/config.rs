@@ -93,6 +93,8 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
+    pub profile_mode: String,
+    pub profile_seconds: u32,
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
@@ -133,6 +135,8 @@ impl Default for LaunchOptions {
             subrender_workers: 8,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
+            profile_mode: "off".into(),
+            profile_seconds: 60,
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -311,6 +315,8 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(matches!(options.profile_mode.as_str(), "off" | "standard" | "advanced"), "Choose a profiling mode");
+        ensure!(matches!(options.profile_seconds, 30 | 60 | 120 | 300), "Choose a benchmark duration");
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),
             "Choose a console"
