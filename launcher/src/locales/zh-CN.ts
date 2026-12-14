@@ -1,5 +1,18 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "Import from VODKA or LarpCity": "从 VODKA 或 LarpCity 导入",
+  "Looking for saves…": "正在查找存档…",
+  "Choose the original installation or its data folder to find saves.": "请选择原安装目录或其数据目录以查找存档。",
+  "Select a compatible cache folder": "选择兼容的缓存目录",
+  "Select the settings file to copy": "选择要复制的设置文件",
+  "Select your original VODKA or LarpCity folder": "选择原 VODKA 或 LarpCity 目录",
+  "Copy Settings.ini": "复制 Settings.ini",
+  "Copy Bindings.ini": "复制 Bindings.ini",
+  "Copy launcher preferences": "复制启动器偏好设置",
+  "Copy compatible cache": "复制兼容缓存",
+  "Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?": "请只复制使用同一显卡、驱动程序和渲染设置的兼容 VODKA 版本的缓存。继续吗？",
+  "Copy launcher preferences, preserve your paths and back up the current configuration?": "要复制启动器偏好设置、保留当前路径并备份当前配置吗？",
+  "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.": "Optimized 会读写此路径。如果原版 VODKA 也使用此路径，两个版本都可能修改同一批文件。请使用 Optimized 默认路径或导入副本。",
   "Automatic controller layout": "自动匹配手柄布局",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "使步行时的键盘操作与游戏内的手柄布局一致。关闭后将直接使用你设置的按键绑定。",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "磁盘上的按键绑定已更改。你的修改未保存。请重新加载后再试。",

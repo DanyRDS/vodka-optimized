@@ -2440,10 +2440,10 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-action="show-saves">
                 ${icons.folder}<span>${tx('Import saves')}</span>
               </button>
-              <button type="button" class="btn sm" data-action="import-settings-ini">Copy Settings.ini</button>
-              <button type="button" class="btn sm" data-action="import-bindings-ini">Copy Bindings.ini</button>
-              <button type="button" class="btn sm" data-action="import-launcher-preferences">Copy launcher preferences</button>
-              <button type="button" class="btn sm" data-action="import-compatible-cache">Copy compatible cache</button>
+              <button type="button" class="btn sm" data-action="import-settings-ini">${tx('Copy Settings.ini')}</button>
+              <button type="button" class="btn sm" data-action="import-bindings-ini">${tx('Copy Bindings.ini')}</button>
+              <button type="button" class="btn sm" data-action="import-launcher-preferences">${tx('Copy launcher preferences')}</button>
+              <button type="button" class="btn sm" data-action="import-compatible-cache">${tx('Copy compatible cache')}</button>
             </div>
           </div>
           ${isNvidiaGpu() ? `<div class="setting-row">
@@ -4128,10 +4128,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       })
       if (typeof source !== 'string' || setupBusy || isBusyProcess()) break
       if (kind === 'cache' && !window.confirm(
-        'Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?',
+        t('Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?'),
       )) break
       if (kind === 'launcher' && !window.confirm(
-        'Copy launcher preferences, preserve your paths and back up the current configuration?',
+        t('Copy launcher preferences, preserve your paths and back up the current configuration?'),
       )) break
       setupBusy = 'optimized-import'
       try {

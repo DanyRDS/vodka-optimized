@@ -1,6 +1,19 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Import from VODKA or LarpCity": "VODKA 또는 LarpCity에서 가져오기",
+  "Looking for saves…": "저장 파일 검색 중…",
+  "Choose the original installation or its data folder to find saves.": "저장 파일을 찾으려면 원본 설치 폴더나 데이터 폴더를 선택하세요.",
+  "Select a compatible cache folder": "호환되는 캐시 폴더 선택",
+  "Select the settings file to copy": "복사할 설정 파일 선택",
+  "Select your original VODKA or LarpCity folder": "원본 VODKA 또는 LarpCity 폴더 선택",
+  "Copy Settings.ini": "Settings.ini 복사",
+  "Copy Bindings.ini": "Bindings.ini 복사",
+  "Copy launcher preferences": "런처 환경설정 복사",
+  "Copy compatible cache": "호환 캐시 복사",
+  "Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?": "GPU, 드라이버 및 렌더링 설정이 같은 호환 버전의 VODKA에서만 캐시를 복사하세요. 계속할까요?",
+  "Copy launcher preferences, preserve your paths and back up the current configuration?": "경로를 유지하고 현재 구성을 백업한 뒤 런처 환경설정을 복사할까요?",
+  "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.": "Optimized는 이 경로에서 파일을 읽고 씁니다. 원본 VODKA도 이 경로를 사용하면 두 버전이 같은 파일을 변경할 수 있습니다. Optimized 기본 경로를 사용하거나 복사본을 가져오세요.",
   "Automatic controller layout": "컨트롤러 레이아웃 자동 적용",
   "Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.": "도보 이동 시 키보드 조작을 게임 내 컨트롤러 레이아웃에 맞춥니다. 끄면 지정한 키를 그대로 사용합니다.",
   "Bindings changed on disk. Your edit was not saved. Reload and try again.": "디스크의 키 설정이 변경되어 수정 사항을 저장하지 못했습니다. 키 설정을 다시 불러온 후 다시 시도하세요.",
