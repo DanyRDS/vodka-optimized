@@ -240,18 +240,8 @@ impl Config {
                     .map(Path::to_owned)
             })
             .unwrap_or_default();
-        let larp_exe = [beside]
-            .into_iter()
-            .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .flat_map(|dir| {
-                [
-                    dir.join("vodka.exe"),
-                    dir.join("bin").join("vodka.exe"),
-                    dir.join("larp.exe"),
-                    dir.join("bin").join("larp.exe"),
-                ]
-            })
+        let larp_exe = beside.into_iter()
+            .flat_map(|dir| [dir.join("vodka.exe"), dir.join("bin").join("vodka.exe")])
             .find(|file| file.is_file())
             .unwrap_or_default();
         // Only the Optimized profile supplies writable defaults. A game folder

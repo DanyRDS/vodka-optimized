@@ -474,31 +474,13 @@ fn prepare_command_for_adapter(
         }
         let data = config::data_dir(&paths.data_dir)?;
         child.env("LARP_DATA_DIR", data);
-        let bindings_file = if saved_bindings {
-            Some(paths.bindings.clone())
-        } else {
-            // A stale saved path falls back just like an unset one (#311).
-            crate::bindings::write_resolved(
-                Path::new(""),
-                &paths.game_dir,
-                &paths.data_dir,
-                &paths.data_dir,
-                None,
-                |file| {
-                    if !file.is_file()
-                        && let Err(err) = crate::bindings::create_defaults(file)
-                    {
-                        // A simultaneous editor save may have created it first.
-                        if !file.is_file() {
-                            return Err(err);
-                        }
-                    }
-                    Ok(file.to_owned())
-                },
-            )
-            .ok()
-        };
-        let bindings = bindings_file.unwrap_or_else(|| paths.data_dir.join("bindings.ini"));
+        let bindings = crate::bindings::resolve_path(
+            &paths.bindings, &paths.game_dir, &paths.data_dir, &paths.data_dir,
+        );
+        if !saved_bindings && !bindings.is_file() {
+            // The engine can still use in-memory defaults if the file cannot be created.
+            let _ = crate::bindings::create_defaults(&bindings);
+        }
         child.env("LARP_MNK_BINDINGS", bindings);
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }

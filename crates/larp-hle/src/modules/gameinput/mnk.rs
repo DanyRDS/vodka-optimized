@@ -4679,7 +4679,6 @@ mod tests {
         assert_eq!(cin_ws.right_trigger, 1.0);
         assert_eq!(cin_ws.left_y, 1.0);
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

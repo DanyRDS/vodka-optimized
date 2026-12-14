@@ -338,7 +338,10 @@ pub(super) fn import_preferences(kind: &str, source: &Path, base: &Path) -> Resu
 
 pub(super) fn import_cache(source: &Path, base: &Path) -> Result<String> {
     let target = crate::config::private_target(base, Path::new("cache"))?;
-    ensure!(source.is_absolute() && plain_dir(source), "Choose a regular cache folder.");
+    ensure!(
+        source.is_absolute() && plain_dir(source) && plain_dir(&source.join("shaders")),
+        "Choose a VODKA cache folder containing a regular shaders directory."
+    );
     ensure!(!target.try_exists()?, "The Optimized cache already exists. Move it aside before importing.");
     let source = fs::canonicalize(source)?;
     let parent = base.ancestors().find(|path| path.exists()).context("Missing destination drive")?;
