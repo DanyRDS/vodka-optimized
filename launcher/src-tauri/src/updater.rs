@@ -281,7 +281,6 @@ fn cleanup_backup(path: &Path) {
     }
 }
 
-#[cfg(test)]
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
