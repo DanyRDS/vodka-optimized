@@ -253,6 +253,11 @@ env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u WINEPREFIX XDG_DATA_HOME=bad XDG_C
     bash "$setup" --check > "$scratch/xdg"
 grep -Fxq "Saves: $HOME/.local/share/vodka-optimized/data" "$scratch/xdg"
 grep -Fxq "Cache: $HOME/.cache/vodka-optimized" "$scratch/xdg"
+mkdir -p "$scratch/original-vodka"
+ln -s "$scratch/original-vodka" "$XDG_DATA_HOME/vodka-optimized"
+reject 'default Optimized data path is linked' env -u LARP_LINUX_DATA -u LARP_DATA_DIR bash "$setup" --check
+unlink "$XDG_DATA_HOME/vodka-optimized"
+[[ -z $(ls -A "$scratch/original-vodka") ]]
 [[ ! -e $HOME/.cache/vodka-optimized && ! -e $HOME/.local/share/vodka-optimized ]]
 for mode in prepare-shaders translate; do
     LARP_GAME_DIR=/wrong bash "$run" "--$mode" "$scratch/Title %1" -- --pipelines

@@ -146,10 +146,24 @@ runner_paths() {
     [[ ${XDG_DATA_HOME:-} == /* ]] || XDG_DATA_HOME=$HOME/.local/share
     [[ ${XDG_CACHE_HOME:-} == /* ]] || XDG_CACHE_HOME=$HOME/.cache
     base=$XDG_DATA_HOME/vodka-optimized
+    if [[ -z ${LARP_LINUX_DATA:-${LARP_DATA_DIR:-}} ]]; then
+        local default
+        for default in "$base" "$base/data" "$base/data/bindings.ini" "$base/data/7952987A" \
+            "$base/data/7952987A/settings.ini" "$base/data/7952987A/saves"; do
+            [[ ! -L $default ]] || die "The default Optimized data path is linked: $default"
+        done
+    fi
+    if [[ -z ${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-}} ]]; then
+        [[ ! -L $XDG_CACHE_HOME/vodka-optimized && ! -L $XDG_CACHE_HOME/vodka-optimized/shaders ]] ||
+            die 'The default Optimized cache path is linked.'
+    fi
     data=$(state_path "${LARP_LINUX_DATA:-${LARP_DATA_DIR:-$base/data}}")
     cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-optimized}}")
     runner=${VODKA_RUNNER:-proton}
     local custom_prefix=${WINEPREFIX:-}
+    if [[ -z $custom_prefix ]]; then
+        [[ ! -L $base && ! -L $base/$runner ]] || die 'The default Optimized runner prefix is linked.'
+    fi
     WINEPREFIX=$(state_path "${WINEPREFIX:-$base/$runner}")
     export WINEPREFIX
     if [[ -n ${LARP_LINUX_DATA:-${LARP_DATA_DIR:-}}${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-}}$custom_prefix ]]; then

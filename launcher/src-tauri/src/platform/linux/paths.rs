@@ -141,13 +141,23 @@ impl Environment {
             p.data_dir = self
                 .path("LARP_LINUX_DATA")
                 .or_else(|| self.path("LARP_DATA_DIR"))
-                .unwrap_or(self.data()?.join("data"));
+                .map_or_else(|| -> Result<PathBuf> {
+                    let base = self.data()?;
+                    for path in ["data/bindings.ini", "data/7952987A/settings.ini", "data/7952987A/saves"] {
+                        crate::config::private_target(&base, Path::new(path))?;
+                    }
+                    Ok(base.join("data"))
+                }, Ok)?;
         }
         if p.cache_dir.as_os_str().is_empty() {
             p.cache_dir = self
                 .path("LARP_LINUX_CACHE")
                 .or_else(|| self.path("LARP_CACHE_DIR"))
-                .unwrap_or(self.xdg("XDG_CACHE_HOME", ".cache")?.join("vodka-optimized"));
+                .map_or_else(|| -> Result<PathBuf> {
+                    let root = self.xdg("XDG_CACHE_HOME", ".cache")?.join("vodka-optimized");
+                    crate::config::private_target(&root, Path::new("shaders"))?;
+                    Ok(root)
+                }, Ok)?;
         }
         p.data_dir = self.resolved(&p.data_dir)?;
         p.cache_dir = self.resolved(&p.cache_dir)?;

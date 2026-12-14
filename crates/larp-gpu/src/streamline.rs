@@ -525,7 +525,9 @@ pub(crate) fn load_dlss_int8() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %dll.display(), %error, "DLSS INT8: could not load the DLL");
         } else {
-            let _ = LOADED_INT8.set((sr_mode, rr_mode, frame_generation));
+            if crate::profile::status().is_some() {
+                let _ = LOADED_INT8.set((sr_mode, rr_mode, frame_generation));
+            }
             tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation, "DLSS INT8: DLL loaded");
         }
     });

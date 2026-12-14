@@ -134,19 +134,31 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 
 #[tauri::command]
 fn check_path(state: State<'_, Launcher>, key: String, path: PathBuf) -> Reply<Option<&'static str>> {
-    reply((|| {
-        platform::check_path(&key, &path)?;
-        let (data, cache) = platform::owned_storage(&state.base)?;
-        let private = match key.as_str() {
-            "dataDir" => path == data,
-            "cacheDir" => path == cache,
-            "bindings" => path.as_os_str().is_empty() || path == data.join("bindings.ini"),
-            _ => true,
-        };
-        Ok((!private).then_some(
-            "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.",
-        ))
-    })())
+    reply(check_path_for_base(&state.base, &key, &path))
+}
+
+fn check_path_for_base(base: &Path, key: &str, path: &Path) -> Result<Option<&'static str>> {
+    platform::check_path(key, path)?;
+    let (data, cache) = platform::owned_storage(base)?;
+    let private = match key {
+        "dataDir" => path == data,
+        "cacheDir" => path == cache,
+        "bindings" => path.as_os_str().is_empty() || path == data.join("bindings.ini"),
+        _ => true,
+    };
+    Ok((!private).then_some(
+        "Optimized will read and write this custom path. If original VODKA also uses it, both builds can change the same files. Use the default Optimized path or import a copy to keep them separate.",
+    ))
+}
+
+#[test]
+fn owned_paths_need_no_warning_but_shared_paths_do() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("vodka-optimized-state");
+    for (key, name) in [("dataDir", "data"), ("cacheDir", "cache")] {
+        assert!(check_path_for_base(&base, key, &base.join(name)).unwrap().is_none());
+        assert!(check_path_for_base(&base, key, &temp.path().join(name)).unwrap().is_some());
+    }
 }
 
 // The mutex serializes saves. A transition to frozen waits for the last

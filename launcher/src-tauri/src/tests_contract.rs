@@ -332,20 +332,20 @@ fn path_picker_contract_validates_type_extension_and_writable_ancestors() {
         ),
     ] {
         assert_eq!(
-            check_path(key.into(), PathBuf::new()).is_ok(),
+            crate::platform::check_path(key, Path::new("")).is_ok(),
             optional,
             "{key}"
         );
-        assert!(check_path(key.into(), "relative".into()).is_err(), "{key}");
+        assert!(crate::platform::check_path(key, Path::new("relative")).is_err(), "{key}");
         // Linux can only use the runtime verified beside this launcher.
         #[cfg(target_os = "linux")]
         if key == "larpExe" {
-            assert!(check_path(key.into(), valid).is_err());
-            assert!(check_path(key.into(), invalid).is_err());
+            assert!(crate::platform::check_path(key, &valid).is_err());
+            assert!(crate::platform::check_path(key, &invalid).is_err());
             continue;
         }
-        assert!(check_path(key.into(), valid).is_ok(), "{key}");
-        assert!(check_path(key.into(), invalid).is_err(), "{key}");
+        assert!(crate::platform::check_path(key, &valid).is_ok(), "{key}");
+        assert!(crate::platform::check_path(key, &invalid).is_err(), "{key}");
     }
     for name in [
         "larp-launcher.exe",
