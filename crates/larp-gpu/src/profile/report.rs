@@ -578,8 +578,14 @@ fn requested_extra_flag(key: &str, raw: Option<&str>) -> Flag {
     }
 }
 
+fn boolean_flags() -> impl Iterator<Item = (&'static str, Option<bool>)> {
+    crate::perf_flags::profile_flags().into_iter()
+        .chain(crate::draw::profile_flags())
+        .chain(crate::host::profile_flags())
+}
+
 fn requested_flags() -> impl Iterator<Item = (&'static str, Flag)> {
-    crate::perf_flags::profile_flags().into_iter().map(|(key, _)| {
+    boolean_flags().map(|(key, _)| {
         let value = std::env::var(key).ok();
         (key, Flag::Bool(value.map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))))
     }).chain(EXTRA_FLAGS.into_iter().map(|key| {
@@ -598,7 +604,7 @@ fn effective_flags() -> Vec<(&'static str, Flag)> {
         Flag::Number(parts),
         Flag::Number(weight),
     ];
-    crate::perf_flags::profile_flags().into_iter().map(|(key, state)| (key, Flag::Bool(state)))
+    boolean_flags().map(|(key, state)| (key, Flag::Bool(state)))
         .chain(EXTRA_FLAGS.into_iter().zip(values)).collect()
 }
 

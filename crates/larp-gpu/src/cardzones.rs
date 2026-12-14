@@ -318,6 +318,7 @@ fn mark_kind(
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
+        list.flush_pending_barriers();
         marked(&list.list, &list.zones, key, scope, None, name, label);
     }
 }
