@@ -4,9 +4,9 @@
 mod report;
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,18 +49,9 @@ struct Runtime {
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static PHASE: AtomicU8 = AtomicU8::new(0);
 static TOGGLE: AtomicBool = AtomicBool::new(false);
-static SESSION: AtomicU64 = AtomicU64::new(0);
-static FRAME: AtomicU64 = AtomicU64::new(0);
-static LOST: AtomicU64 = AtomicU64::new(0);
-static GENERATED: AtomicU64 = AtomicU64::new(0);
-static GENERATED_KNOWN: AtomicBool = AtomicBool::new(false);
-static SEEN_LISTS: AtomicU64 = AtomicU64::new(0);
-static SAMPLED_LISTS: AtomicU64 = AtomicU64::new(0);
-static LANDED_LISTS: AtomicU64 = AtomicU64::new(0);
-static FULL_MARKS: AtomicU64 = AtomicU64::new(0);
-static FAILED_QUERIES: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: Mutex<Option<Arc<Capture>>> = Mutex::new(None);
+static RECORDING: AtomicBool = AtomicBool::new(false);
 static HEAPS: AtomicUsize = AtomicUsize::new(0);
-static EVERY: AtomicU64 = AtomicU64::new(4);
 const MAX_HEAPS: usize = 256;
 const MAILBOX: usize = 256;
 
@@ -70,6 +61,7 @@ struct Options {
     duration: Duration,
     warmup: Duration,
     every: u64,
+    seed: u64,
 }
 
 fn number(key: &str, default: u64, min: u64, max: u64) -> u64 {
@@ -86,8 +78,8 @@ pub fn configure(mode: Mode, profile: PathBuf, metadata: Metadata) {
         duration: Duration::from_secs(number("LARP_PROFILE_SECONDS", 60, 1, 300)),
         warmup: Duration::from_secs(number("LARP_PROFILE_WARMUP", 5, 0, 60)),
         every: number("LARP_PROFILE_SAMPLE_EVERY", 4, 1, 128),
+        seed: number("LARP_PROFILE_SEED", 0x56_4f_44_4b_41, 0, u64::MAX),
     };
-    EVERY.store(options.every, Relaxed);
     let key = 0x70 + number("LARP_PROFILE_KEY", 11, 1, 12) as i32 - 1;
     let (sender, receiver) = mpsc::sync_channel(MAILBOX);
     let worker = std::thread::Builder::new().name("vodka-profile-export".into())
@@ -128,42 +120,104 @@ pub(crate) fn frame(now: Instant, foreground: impl FnOnce() -> bool) {
     let down = pressed(0x11) && pressed(0x10) && pressed(runtime.key) && foreground();
     if down && !runtime.down.swap(down, Relaxed) {
         TOGGLE.store(true, Relaxed);
-        offer(Event::Wake);
+        let _ = runtime.sender.try_send(Event::Wake);
     } else if !down {
         runtime.down.store(false, Relaxed);
     }
-    let session = SESSION.load(Acquire);
-    if session != 0 {
-        let seq = FRAME.fetch_add(1, Relaxed);
-        offer(Event::Frame { session, seq, now });
+    if let Some(capture) = current_at(now) {
+        let _ = capture.update(|c| {
+            let seq = c.rendered;
+            c.rendered += 1;
+            if !offer(Event::Frame { session: capture.id, seq, now }) {
+                c.lost += 1;
+            }
+        });
     }
 }
 
 pub(crate) fn generated(count: u64) {
-    if SESSION.load(Acquire) != 0 {
-        GENERATED_KNOWN.store(true, Relaxed);
-        GENERATED.fetch_add(count, Relaxed);
+    if let Some(capture) = current_at(Instant::now()) {
+        let _ = capture.update(|c| *c.generated.get_or_insert(0) += count);
+    }
+}
+
+pub(crate) fn present_interval(interval: u32) {
+    if let Some(capture) = current_at(Instant::now()) {
+        let _ = capture.update(|c| c.present_interval = Some(interval));
     }
 }
 
 pub(crate) fn recording() -> bool {
-    SESSION.load(Acquire) != 0
+    RECORDING.load(Acquire)
 }
 
-pub(crate) fn gpu_session() -> u64 {
-    if advanced() { SESSION.load(Acquire) } else { 0 }
+pub(crate) fn gpu_session() -> bool {
+    advanced() && recording()
 }
 
-/// Called once when a recording first reaches an existing card zone.
-pub(crate) fn select_list(session: u64) -> bool {
-    if session == 0 {
-        return false;
+fn current_at(at: Instant) -> Option<Arc<Capture>> {
+    if !recording() {
+        return None;
     }
-    let keep = SEEN_LISTS.fetch_add(1, Relaxed).is_multiple_of(EVERY.load(Relaxed));
-    if keep {
-        SAMPLED_LISTS.fetch_add(1, Relaxed);
+    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|capture| at >= capture.started).cloned()
+}
+
+fn sample(seed: u64, sequence: u64, every: u64) -> bool {
+    // SplitMix64's counter mixer avoids phase-lock with periodic workloads.
+    let mut x = seed.wrapping_add(sequence.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) % every == 0
+}
+
+pub(crate) struct Selection {
+    capture: Arc<Capture>,
+    pub(crate) selected: bool,
+}
+
+pub(crate) fn select_list() -> Option<Selection> {
+    if !advanced() {
+        return None;
     }
-    keep
+    let capture = current_at(Instant::now())?;
+    let selected = capture.update(|c| {
+        let selected = sample(capture.seed, c.seen, capture.every);
+        c.seen += 1;
+        c.sampled += u64::from(selected);
+        selected
+    })?;
+    Some(Selection { capture, selected })
+}
+
+impl Selection {
+    pub(crate) fn missed_query(&self) {
+        let _ = self.capture.update(|c| c.failed += 1);
+    }
+
+    pub(crate) fn full_mark(&self) {
+        let _ = self.capture.update(|c| c.full += 1);
+    }
+
+    pub(crate) fn landed(
+        self, queue: usize, read: impl FnOnce() -> Option<(u64, Vec<GpuSpan>, usize)>,
+    ) {
+        // Readback construction runs outside the short session accounting lock.
+        let data = if self.selected && self.capture.open.load(Acquire) { read() } else { None };
+        self.capture.update(|c| {
+            let Some(coverage) = c.queues.get_mut(queue) else { return };
+            coverage.eligible_landed += 1;
+            coverage.selected_landed += u64::from(self.selected);
+            if let Some((hz, spans, unavailable)) = data {
+                coverage.completed += 1;
+                coverage.spans_completed += spans.len() as u64 + unavailable as u64;
+                c.landed += 1;
+                if !offer(Event::Gpu { session: self.capture.id, queue, hz, spans, unavailable }) {
+                    coverage.mailbox_lost += 1;
+                    c.lost += 1;
+                }
+            }
+        });
+    }
 }
 
 pub(crate) struct QuerySlot;
@@ -177,13 +231,6 @@ impl QuerySlot {
 
 impl Drop for QuerySlot {
     fn drop(&mut self) { HEAPS.fetch_sub(1, Relaxed); }
-}
-
-pub(crate) fn missed_query(session: u64) {
-    if SESSION.load(Acquire) == session { FAILED_QUERIES.fetch_add(1, Relaxed); }
-}
-pub(crate) fn full_mark(session: u64) {
-    if SESSION.load(Acquire) == session { FULL_MARKS.fetch_add(1, Relaxed); }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -231,13 +278,6 @@ pub(crate) struct GpuSpan {
     pub(crate) label: Label,
 }
 
-pub(crate) fn gpu(session: u64, queue: usize, hz: u64, spans: Vec<GpuSpan>, unavailable: usize) {
-    if session != 0 && SESSION.load(Acquire) == session {
-        LANDED_LISTS.fetch_add(1, Relaxed);
-        offer(Event::Gpu { session, queue, hz, spans, unavailable });
-    }
-}
-
 pub(crate) struct Window {
     pub(crate) now: Instant,
     pub(crate) seconds: f64,
@@ -247,10 +287,12 @@ pub(crate) struct Window {
     pub(crate) copied_bytes: u64,
     pub(crate) queued_busy: Option<f64>,
     pub(crate) dimensions: Option<[u32; 4]>,
+    pub(crate) present_interval: Option<u32>,
 }
 
 struct Memory {
     sampled_at: Instant,
+    effective: report::Effective,
     shared: Option<(u64, u64)>,
     budget: Option<u64>,
     usage: Option<u64>,
@@ -273,20 +315,24 @@ fn working_set() -> Option<u64> {
     }
 }
 
-pub(crate) fn window(values: Window) {
-    let session = SESSION.load(Acquire);
-    if session == 0 {
-        return;
+pub(crate) fn window(mut values: Window) {
+    if let Some(capture) = current_at(values.now) {
+        let _ = capture.update(|c| {
+            values.present_interval = c.present_interval;
+            if !offer(Event::Window { session: capture.id, values }) {
+                c.lost += 1;
+            }
+        });
     }
-    offer(Event::Window { session, values });
 }
 
-fn sample_memory() -> Memory {
+fn sample_memory(present_interval: Option<u32>) -> Memory {
     let sampled_at = Instant::now();
     let [local, shared] = crate::host::host().map_or([None, None], |host| host.profile_video_memory());
     let account = crate::hostmem::now();
     Memory {
         sampled_at,
+        effective: report::Effective::sample(present_interval),
         shared,
         budget: local.map(|(budget, _)| budget),
         usage: local.map(|(_, usage)| usage),
@@ -306,13 +352,17 @@ enum Event {
     Window { session: u64, values: Window },
 }
 
-fn offer(event: Event) {
-    if let Some(runtime) = RUNTIME.get()
-        && let Err(TrySendError::Full(event)) = runtime.sender.try_send(event)
-        && !matches!(event, Event::Wake)
-    {
-        LOST.fetch_add(1, Relaxed);
-    }
+fn offer(event: Event) -> bool {
+    RUNTIME.get().is_some_and(|runtime| runtime.sender.try_send(event).is_ok())
+}
+
+#[derive(Default)]
+struct QueueCoverage {
+    eligible_landed: u64,
+    selected_landed: u64,
+    completed: u64,
+    spans_completed: u64,
+    mailbox_lost: u64,
 }
 
 #[derive(Default)]
@@ -325,27 +375,32 @@ struct Counters {
     failed: u64,
     generated: Option<u64>,
     rendered: u64,
+    queues: [QueueCoverage; 2],
+    present_interval: Option<u32>,
 }
 
-impl Counters {
-    fn read() -> Self {
-        Self {
-            lost: LOST.load(Relaxed),
-            seen: SEEN_LISTS.load(Relaxed),
-            sampled: SAMPLED_LISTS.load(Relaxed),
-            landed: LANDED_LISTS.load(Relaxed),
-            full: FULL_MARKS.load(Relaxed),
-            failed: FAILED_QUERIES.load(Relaxed),
-            rendered: FRAME.load(Relaxed),
-            generated: GENERATED_KNOWN.load(Relaxed).then(|| GENERATED.load(Relaxed)),
-        }
+struct Capture {
+    id: u64,
+    started: Instant,
+    seed: u64,
+    every: u64,
+    open: AtomicBool,
+    counters: Mutex<Option<Counters>>,
+}
+
+impl Capture {
+    fn new(id: u64, started: Instant, options: Options) -> Self {
+        Self { id, started, seed: options.seed, every: options.every, open: AtomicBool::new(true),
+            counters: Mutex::new(Some(Counters::default())) }
     }
 
-    fn reset() {
-        for count in [&FRAME, &LOST, &SEEN_LISTS, &SAMPLED_LISTS, &LANDED_LISTS, &FULL_MARKS, &FAILED_QUERIES, &GENERATED] {
-            count.store(0, Relaxed);
-        }
-        GENERATED_KNOWN.store(false, Relaxed);
+    fn update<T>(&self, f: impl FnOnce(&mut Counters) -> T) -> Option<T> {
+        self.counters.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(f)
+    }
+
+    fn seal(&self) -> Counters {
+        self.open.store(false, Release);
+        self.counters.lock().unwrap_or_else(|e| e.into_inner()).take().expect("active capture")
     }
 }
 
@@ -361,7 +416,9 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
                 session.add(event);
             }
             if toggle || now.duration_since(session.start) >= options.duration {
-                SESSION.store(0, Release);
+                RECORDING.store(false, Release);
+                let capture = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take().expect("active capture");
+                let counters = capture.seal();
                 PHASE.store(3, Relaxed);
                 let mut done = active.take().expect("active session");
                 // Already offered events may still be in the bounded mailbox.
@@ -369,7 +426,6 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
                 for event in receiver.try_iter().take(MAILBOX) {
                     done.add(event);
                 }
-                let counters = Counters::read();
                 match done.save(&root, &metadata, options, now, toggle, counters) {
                     Ok(()) => {
                         PHASE.store(4, Relaxed);
@@ -391,9 +447,9 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
         } else if warm.is_some_and(|until| now >= until) {
             warm = None;
             id += 1;
-            Counters::reset();
             active = Some(report::Session::new(id, now));
-            SESSION.store(id, Release);
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Capture::new(id, now, options)));
+            RECORDING.store(true, Release);
             PHASE.store(2, Relaxed);
         }
     }
@@ -406,6 +462,53 @@ fn off_does_not_initialize_a_recorder() {
     });
     assert!(RUNTIME.get().is_none());
     assert!(!advanced());
-    assert_eq!(gpu_session(), 0);
+    assert!(!gpu_session());
     assert!(!recording());
+}
+
+#[test]
+fn seeded_sampling_covers_interleaved_repeating_categories() {
+    let every = 4;
+    let n = 16_384;
+    let picks = |seed| {
+        let mut buckets = [0; 4];
+        for sequence in 0..n {
+            if sample(seed, sequence, every) {
+                buckets[(sequence % 4) as usize] += 1;
+            }
+        }
+        buckets
+    };
+    assert_eq!(picks(9), picks(9));
+    assert_ne!(picks(9), picks(10));
+    assert!(picks(9).iter().all(|&count| (900..1150).contains(&count)));
+}
+
+#[test]
+fn sealed_capture_cannot_update_a_later_session() {
+    let options = Options { mode: Mode::Advanced, duration: Duration::ZERO,
+        warmup: Duration::ZERO, every: 1, seed: 7 };
+    let old = Arc::new(Capture::new(1, Instant::now(), options));
+    assert!(old.update(|c| c.rendered += 1).is_some());
+    let counts = old.seal();
+    let new = Capture::new(2, Instant::now(), options);
+    let stale = Selection { capture: old.clone(), selected: true };
+    stale.missed_query();
+    stale.full_mark();
+    stale.landed(0, || panic!("sealed capture must not read"));
+    assert!(old.update(|c| c.lost += 1).is_none());
+    assert_eq!(counts.rendered, 1);
+    assert_eq!(new.seal().queues[0].eligible_landed, 0);
+}
+
+#[test]
+fn query_slot_can_be_released_and_acquired_after_saturation() {
+    let mut full = (0..MAX_HEAPS).map(|_| QuerySlot::take().unwrap()).collect::<Vec<_>>();
+    assert!(QuerySlot::take().is_none());
+    drop(full.pop());
+    let another_category = QuerySlot::take();
+    assert!(another_category.is_some());
+    drop(another_category);
+    drop(full);
+    assert_eq!(HEAPS.load(Relaxed), 0);
 }

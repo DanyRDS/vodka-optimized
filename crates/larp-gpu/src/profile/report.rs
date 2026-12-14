@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA: u32 = 1;
+const SCHEMA: u32 = 2;
 const MAX_FRAMES: usize = 360_000;
 const MAX_WINDOWS: usize = 320;
 const MAX_LABELS: usize = 4096;
@@ -34,6 +34,8 @@ struct Queue {
     categories: BTreeMap<&'static str, Aggregate>,
     labels: BTreeMap<Label, Aggregate>,
     duration: Aggregate,
+    delivered: u64,
+    spans_delivered: u64,
 }
 
 impl Queue {
@@ -113,6 +115,8 @@ impl Session {
             Event::Gpu { session, queue, hz, spans, unavailable } if session == self.id => {
                 self.unavailable_gpu += unavailable as u64;
                 if let Some(q) = self.queues.get_mut(queue) {
+                    q.delivered += 1;
+                    q.spans_delivered += spans.len() as u64 + unavailable as u64;
                     for span in spans {
                         if !q.add(hz, span) {
                             self.unavailable_gpu += 1;
@@ -124,7 +128,8 @@ impl Session {
             }
             Event::Window { session, values } if session == self.id && self.windows.len() < MAX_WINDOWS => {
                 if values.now.duration_since(self.start).as_secs_f64() >= values.seconds {
-                    self.windows.push((values, sample_memory()));
+                    let memory = sample_memory(values.present_interval);
+                    self.windows.push((values, memory));
                 }
             }
             _ => {}
@@ -227,15 +232,31 @@ impl Session {
             string_or_null(metadata.game), json(metadata.console))?;
         let adapter = if self.windows.is_empty() { None } else { crate::host::host().and_then(|host| host.profile_adapter()) };
         let (cpu, ram) = machine();
-        writeln!(header, "  \"gpu\": {}, \"cpu\": {}, \"driver\": null, \"installed_ram_bytes\": {}, \"dedicated_vram_bytes\": {},",
+        writeln!(header, "  \"gpu\": {}, \"cpu\": {}, \"installed_ram_bytes\": {}, \"dedicated_vram_bytes\": {},",
             string_or_null(adapter.as_ref().map(|(name, _)| name.as_str())),
             string_or_null(cpu.as_deref()), optional(ram, "null"),
             optional(adapter.map(|(_, bytes)| bytes), "null"))?;
-        writeln!(header, "  \"frame_generation_requested\": {}, \"vsync_requested\": {}, \"fps_limit_requested\": {}, \"upscaler_requested\": {}, \"upscaler_scale_requested\": {},",
+        let driver = if self.windows.is_empty() { None } else {
+            crate::host::host().and_then(|host| host.profile_driver_version())
+        };
+        writeln!(header, "  \"gpu_driver_version\": {}, \"gpu_driver_version_source\": {},",
+            string_or_null(driver.as_deref()), string_or_null(driver.as_ref().map(|_| "dxgi_umd")))?;
+        writeln!(header, "  \"requested_settings\": {{\"frame_generation\": {}, \"vsync\": {}, \"fps_cap\": {}, \"upscaler\": {}, \"upscaler_scale\": {}, \"dlss_preset\": {}, \"ray_reconstruction\": {}, \"rr_preset\": {}, \"rt\": {}, \"performance_flags\": {}}},",
             requested("LARP_FRAME_GENERATION", &["off", "auto", "2x", "3x", "4x"]),
-            requested("LARP_VSYNC", &["0", "1", "on", "off"]), rate_requested(),
+            requested("LARP_VSYNC", &["0", "1", "on", "off", "true", "false"]), rate_requested(),
             requested("LARP_UPSCALER", &["auto", "native", "dlss", "fsr", "xess", "off"]),
-            requested("LARP_UPSCALER_SCALE", &["quality", "balanced", "performance", "ultra-performance", "native"]))?;
+            scale_requested(),
+            preset_requested("LARP_DLSS_PRESET"),
+            requested("LARP_RR", &["0", "1", "on", "off", "true", "false"]),
+            preset_requested("LARP_RR_PRESET"),
+            requested("LARP_RT", &["hardware", "off"]),
+            flags_json(crate::perf_flags::profile_flags().iter().map(|(key, _)| (*key, requested_flag(key)))))?;
+        let first = self.windows.first().map(|(_, m)| &m.effective);
+        let last = self.windows.last().map(|(_, m)| &m.effective);
+        let changes = self.windows.windows(2).filter(|pair| pair[0].1.effective != pair[1].1.effective).count();
+        writeln!(header, "  \"effective_settings\": {{\"first\": {}, \"last\": {}, \"sampled_changes\": {changes}}},",
+            first.map_or_else(|| "null".into(), Effective::json),
+            last.map_or_else(|| "null".into(), Effective::json))?;
         // Only validated, bounded enum values and boolean presence are exported.
         writeln!(header, "  \"diagnostics\": {{\"tracy_build\": {}, \"card_times_requested\": {}, \"thin_trace_requested\": {}}},",
             larp_tracy::ON, env_enabled("LARP_CARD_TIMES"), env_enabled("LARP_THIN_TRACE_MS"))?;
@@ -250,11 +271,29 @@ impl Session {
             self.discarded_frames, counts.lost, self.unavailable_gpu)?;
         writeln!(header, "  \"profile_data_incomplete\": {}, \"sampled_gpu_covers_all_work\": false,",
             counts.lost > 0 || counts.failed > 0 || counts.full > 0 || self.unavailable_gpu > 0 ||
-            self.discarded_frames > 0 || stats.count == 0 || (options.mode == Mode::Advanced && counts.sampled != counts.landed))?;
+            self.discarded_frames > 0 || stats.count == 0 || (options.mode == Mode::Advanced && (counts.sampled == 0 || counts.sampled != counts.landed || self.queues.iter().all(|q| q.duration.count == 0))))?;
         let every = (options.mode == Mode::Advanced).then_some(options.every);
         let coverage = (counts.seen != 0).then(|| counts.landed as f64 / counts.seen as f64);
-        writeln!(header, "  \"gpu_sampling\": {{\"every_n_recordings\": {}, \"eligible_recordings\": {}, \"selected_recordings\": {}, \"landed_recordings\": {}, \"landed_fraction\": {}, \"full_marks\": {}, \"query_allocation_failures\": {}}},",
-            optional(every, "null"), counts.seen, counts.sampled, counts.landed, float(coverage, "null"), counts.full, counts.failed)?;
+        let advanced = options.mode == Mode::Advanced;
+        let usable = self.queues.iter().map(|q| q.duration.count).sum::<u64>();
+        let diagnosis = if !advanced { "disabled" }
+            else if usable > 0 { "usable_samples" }
+            else if counts.sampled == 0 { "no_recordings_selected" }
+            else if counts.landed == 0 { "no_timestamp_readbacks_completed" }
+            else if self.queues.iter().all(|q| q.delivered == 0) { "no_readbacks_delivered" }
+            else { "no_valid_timestamp_spans" };
+        writeln!(header, "  \"gpu_sampling\": {{\"sample_one_in\": {}, \"seed\": {}, \"diagnosis\": {}, \"eligible_recordings\": {}, \"selected_recordings\": {}, \"completed_readbacks\": {}, \"completed_fraction_of_eligible\": {}, \"selected_without_completed_readback\": {}, \"full_recordings\": {}, \"query_allocation_failures\": {}, \"queues\": {{",
+            optional(every, "null"), string_or_null(advanced.then(|| options.seed.to_string()).as_deref()),
+            json(diagnosis), counts.seen, counts.sampled, counts.landed, float(coverage, "null"),
+            counts.sampled.saturating_sub(counts.landed), counts.full, counts.failed)?;
+        for ((name, observed), collected) in queues.into_iter().zip(&counts.queues).zip(&self.queues) {
+            let fraction = (observed.eligible_landed > 0).then(|| observed.selected_landed as f64 / observed.eligible_landed as f64);
+            writeln!(header, "    \"{name}\": {{\"eligible_landed\": {}, \"selected_landed\": {}, \"selected_fraction\": {}, \"completed_readbacks\": {}, \"delivered_readbacks\": {}, \"mailbox_lost_readbacks\": {}, \"completed_spans\": {}, \"delivered_spans\": {}, \"usable_spans\": {}}},",
+                observed.eligible_landed, observed.selected_landed, float(fraction, "null"),
+                observed.completed, collected.delivered, observed.mailbox_lost,
+                observed.spans_completed, collected.spans_delivered, collected.duration.count)?;
+        }
+        writeln!(header, "    \"copy\": null}}}},")?;
         writeln!(header, "  \"gpu_queue_sample_union_ms\": {{\"direct\": {}, \"compute\": {}, \"copy\": null}},",
             float(gpu_ms[0], "null"), float(gpu_ms[1], "null"))?;
         writeln!(header, "  \"gpu_queue_timestamp_hz\": {{\"direct\": {}, \"compute\": {}, \"copy\": null}},",
@@ -441,8 +480,91 @@ fn csv(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
+#[derive(PartialEq)]
+pub(super) struct Effective {
+    upscaler: Option<(&'static str, f32, Option<u32>)>,
+    rr: Option<bool>,
+    fg: Option<(&'static str, Option<u32>)>,
+    rt: Option<&'static str>,
+    interval_us: Option<u64>,
+    sync_interval: Option<u32>,
+    flags: [(&'static str, Option<bool>); 5],
+}
+
+impl Effective {
+    pub(super) fn sample(sync_interval: Option<u32>) -> Self {
+        let fg = crate::xefg::status().map(|(_, each)| ("XeSS FG", Some(each)))
+            .or_else(|| crate::dlssfg::running().map(|generator| {
+                let extra = crate::dlssfg::generated_each();
+                (generator.name(), (extra > 0).then_some(extra.saturating_add(1)))
+            }));
+        let rr = crate::rr::profile_taken();
+        Self {
+            upscaler: crate::dlss::profile_taken(), rr, fg, rt: crate::rt::profile_mode(),
+            interval_us: crate::frame::profile_interval_us(), sync_interval,
+            flags: crate::perf_flags::profile_flags(),
+        }
+    }
+
+    fn json(&self) -> String {
+        let (upscaler, scale, preset) = self.upscaler.map_or((None, None, None), |(name, scale, preset)| {
+            (Some(name), Some(f64::from(scale)), preset.map(u64::from))
+        });
+        let (fg, multiplier) = self.fg.unzip();
+        let rr_preset = self.rr.filter(|on| *on).map(|_| u64::from(crate::rr::preset()));
+        let hz = self.interval_us.filter(|&interval| interval > 0).map(|interval| 1_000_000.0 / interval as f64);
+        format!("{{\"upscaler\":{},\"render_scale\":{},\"dlss_configured_preset\":{},\"ray_reconstruction_last_evaluation\":{},\"rr_configured_preset\":{},\"frame_generation\":{},\"fg_multiplier\":{},\"rt\":{},\"fps_cap_hz\":{},\"frame_interval_us\":{},\"present_sync_interval\":{},\"performance_flags\":{}}}",
+            string_or_null(upscaler), float(scale, "null"), optional(preset, "null"),
+            bool_or_null(self.rr), optional(rr_preset, "null"), string_or_null(fg),
+            optional(multiplier.flatten().map(u64::from), "null"), string_or_null(self.rt),
+            float(hz, "null"), optional(self.interval_us, "null"), optional(self.sync_interval.map(u64::from), "null"),
+            flags_json(self.flags))
+    }
+}
+
+fn bool_or_null(state: Option<bool>) -> &'static str {
+    match state {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    }
+}
+
+fn requested_flag(key: &str) -> Option<bool> {
+    let value = std::env::var(key).ok()?;
+    Some(!matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+}
+
+fn flags_json(flags: impl IntoIterator<Item = (&'static str, Option<bool>)>) -> String {
+    let entries: Vec<_> = flags.into_iter().map(|(key, value)| format!("{}:{}", json(key), bool_or_null(value))).collect();
+    format!("{{{}}}", entries.join(","))
+}
+
+fn scale_requested() -> String {
+    let raw = std::env::var("LARP_UPSCALER_SCALE").ok();
+    if let Some(scale) = raw.as_deref().and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|&scale| (0.0..=2.0).contains(&scale) && scale > 0.0)
+    {
+        return float(Some(scale), "null");
+    }
+    requested("LARP_UPSCALER_SCALE", &["quality", "balanced", "performance", "ultra-performance", "native", "dlaa"])
+}
+
+fn preset_requested(key: &str) -> String {
+    let value = std::env::var(key).unwrap_or_default().trim().to_ascii_uppercase();
+    if value == "DEFAULT" || (value.len() == 1 && value.bytes().all(|b| b.is_ascii_uppercase()))
+        || value.parse::<u32>().is_ok() {
+        json(&value)
+    } else {
+        "null".into()
+    }
+}
+
 fn requested(key: &str, allowed: &[&str]) -> String {
-    std::env::var(key).ok().and_then(|value| allowed.contains(&value.as_str()).then(|| json(&value)))
+    std::env::var(key).ok().and_then(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        allowed.contains(&value.as_str()).then(|| json(&value))
+    })
         .unwrap_or_else(|| "null".into())
 }
 
@@ -540,7 +662,7 @@ mod tests {
         assert_eq!(queue.rank(false).len(), 100);
         let (tx, _rx) = mpsc::sync_channel(1);
         assert!(tx.try_send(Event::Wake).is_ok());
-        assert!(matches!(tx.try_send(Event::Wake), Err(TrySendError::Full(_))));
+        assert!(matches!(tx.try_send(Event::Wake), Err(mpsc::TrySendError::Full(_))));
     }
 
     #[test]
@@ -550,17 +672,19 @@ mod tests {
         let root = temp.join("app.danyrds.vodka.optimized");
         let start = Instant::now();
         let options = Options {
-            mode: Mode::Advanced, duration: Duration::from_secs(30), warmup: Duration::ZERO, every: 4,
+            mode: Mode::Advanced, duration: Duration::from_secs(30), warmup: Duration::ZERO, every: 4, seed: 42,
         };
         let build = Metadata { upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x" };
         Session::new(1, start).save(&root, &build, options, start, true, Counters::default()).unwrap();
         let folder = fs::read_dir(root.join("benchmarks")).unwrap().next().unwrap().unwrap().path();
         let summary = fs::read_to_string(folder.join("summary.json")).unwrap();
-        assert!(summary.contains("\"schema_version\": 1"));
+        assert!(summary.contains("\"schema_version\": 2"));
         assert!(summary.contains("\"stopped_early\": true"));
         assert!(summary.contains("\"profile_data_incomplete\": true"));
         assert!(summary.contains("\"average_rendered_fps\": null"));
         assert!(summary.contains("\"copy\": null"));
+        assert!(summary.contains("\"seed\": \"42\""));
+        assert!(summary.contains("\"diagnosis\": \"no_recordings_selected\""));
         assert_eq!(fs::read_to_string(folder.join("frames.csv")).unwrap().trim(),
             "rendered_sequence,elapsed_seconds,frame_time_ms");
         assert!(folder.join("COMPLETE").is_file());

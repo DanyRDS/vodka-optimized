@@ -10468,6 +10468,13 @@ impl Host {
         Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64))
     }
 
+    pub(crate) fn profile_driver_version(&self) -> Option<String> {
+        // SAFETY: DXGI exposes the active adapter's UMD package version for IDXGIDevice.
+        let version = unsafe { self.adapter.as_ref()?.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+        (version != 0).then(|| format!("{}.{}.{}.{}", version >> 48,
+            (version >> 32) & 0xffff, (version >> 16) & 0xffff, version & 0xffff))
+    }
+
     pub(crate) fn profile_timestamp_hz(&self, queue: usize) -> Option<u64> {
         // SAFETY: query the clock of the queue that ran this list.
         unsafe { self.queues.get(queue)?.GetTimestampFrequency().ok() }.filter(|&hz| hz != 0)
@@ -15484,6 +15491,7 @@ impl Meter {
                 copied_bytes: prep[1],
                 queued_busy: PROFILE_CARD_CLOCK_READY.load(Ordering::Acquire).then_some(busy),
                 dimensions: crate::dlss::dispatch_sizes(),
+                present_interval: None,
             });
         }
         crate::hostmem::second();
@@ -16000,6 +16008,7 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
+                crate::profile::present_interval(sync_interval);
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
