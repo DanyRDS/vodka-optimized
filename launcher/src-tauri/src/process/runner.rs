@@ -129,12 +129,12 @@ impl Runner {
             let changes = ctx.settings_changes(&config, changes);
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let logs = crate::config::private_target(&base, Path::new("logs"))?;
-        fs::create_dir_all(&logs)?;
+        let logs = crate::config::private_target(base, Path::new("logs/launcher.log"))?;
+        fs::create_dir_all(logs.parent().expect("launcher log directory"))?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(logs.join("launcher.log"))?;
+            .open(logs)?;
         let mut output = Output {
             installation,
             app,

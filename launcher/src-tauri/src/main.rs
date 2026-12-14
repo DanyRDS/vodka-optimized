@@ -136,10 +136,11 @@ async fn hardware_info() -> Reply<hardware::Hardware> {
 fn check_path(state: State<'_, Launcher>, key: String, path: PathBuf) -> Reply<Option<&'static str>> {
     reply((|| {
         platform::check_path(&key, &path)?;
+        let (data, cache) = platform::owned_storage(&state.base)?;
         let private = match key.as_str() {
-            "dataDir" => path == state.base.join("data"),
-            "cacheDir" => path == state.base.join("cache"),
-            "bindings" => path.as_os_str().is_empty() || path == state.base.join("data").join("bindings.ini"),
+            "dataDir" => path == data,
+            "cacheDir" => path == cache,
+            "bindings" => path.as_os_str().is_empty() || path == data.join("bindings.ini"),
             _ => true,
         };
         Ok((!private).then_some(
@@ -576,10 +577,12 @@ async fn import_optimized_data(state: State<'_, Launcher>, kind: String, source:
         if state.runner.busy() {
             return Err("Stop the current operation before importing data.".into());
         }
+        let _transaction = reply(updater::begin_file_transaction())?;
+        let (data, cache) = reply(platform::owned_storage(&state.base))?;
         reply(if kind == "cache" {
-            save_import::import_cache(&source, &state.base)
+            save_import::import_cache(&source, &cache)
         } else {
-            save_import::import_preferences(&kind, &source, &state.base)
+            save_import::import_preferences(&kind, &source, &state.base, &data)
         })
     })
     .await
@@ -695,11 +698,16 @@ fn startup_failure(app: &AppHandle, error: anyhow::Error) {
 }
 
 fn setup_launcher(app: &AppHandle) -> Result<()> {
-    let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
-    config::private_target(&base, Path::new("webview"))?;
+    let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_local_data_dir()?))?;
+    for name in [
+        "launcher-config.json", "logs/launcher.log", "data/bindings.ini",
+        "data/7952987A/settings.ini", "data/7952987A/saves",
+        "data/7952987A/crashes.log", "cache/shaders", "benchmarks", "webview",
+    ] {
+        config::private_target(&base, Path::new(name))?;
+    }
     app.manage(Launcher::new(base));
     instance::enter(app)?;
-    if platform::UPDATES { updater::cleanup_old_launcher(); }
     let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
     quick_play::start(app, play)
 }
@@ -792,7 +800,8 @@ fn main() {
 }
 
 fn portable_directory(dir: &Path) -> Option<PathBuf> {
-    dir.join("vodka-optimized-portable.txt").is_file()
+    fs::symlink_metadata(dir.join("vodka-optimized-portable.txt"))
+        .is_ok_and(|meta| meta.file_type().is_file())
         .then(|| dir.join("vodka-optimized-state"))
 }
 

@@ -47,7 +47,7 @@ impl Environment {
             .filter(|p| p.is_absolute())
             .context("Set HOME to an absolute Linux path")
     }
-    pub(super) fn xdg(&self, key: &str, default: &str) -> Result<PathBuf> {
+    pub(crate) fn xdg(&self, key: &str, default: &str) -> Result<PathBuf> {
         let home = self.home()?;
         Ok(self
             .path(key)

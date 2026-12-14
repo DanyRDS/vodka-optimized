@@ -540,14 +540,14 @@ fn import(
     })
 }
 
-pub(super) fn import_preferences(kind: &str, source: &Path, base: &Path) -> Result<String> {
-    let relative = match kind {
-        "settings" => "data/7952987A/settings.ini",
-        "bindings" => "data/bindings.ini",
-        "launcher" => "launcher-config.json",
+pub(super) fn import_preferences(kind: &str, source: &Path, base: &Path, data: &Path) -> Result<String> {
+    let (root, relative) = match kind {
+        "settings" => (data, "7952987A/settings.ini"),
+        "bindings" => (data, "bindings.ini"),
+        "launcher" => (base, "launcher-config.json"),
         _ => bail!("Unknown settings type"),
     };
-    let target = crate::config::private_target(base, Path::new(relative))?;
+    let target = crate::config::private_target(root, Path::new(relative))?;
     ensure!(source.is_absolute() && data_file(source), "Choose a regular local settings file.");
     let bytes = fs::read(source)?;
     ensure!(!bytes.contains(&0), "The settings file must be text.");
@@ -560,6 +560,8 @@ pub(super) fn import_preferences(kind: &str, source: &Path, base: &Path) -> Resu
                 .context("Reading the source launcher settings")?;
         let current = crate::config::Config::load(base)?;
         incoming.paths = current.paths;
+        #[cfg(target_os = "linux")]
+        { incoming.linux = current.linux; }
         incoming.launch.mfg_unlocker = current.launch.mfg_unlocker;
         incoming.validate()?;
         let mut backup_path = None;
@@ -584,8 +586,10 @@ pub(super) fn import_preferences(kind: &str, source: &Path, base: &Path) -> Resu
     Ok(format!("Copied settings to {}.", target.display()))
 }
 
-pub(super) fn import_cache(source: &Path, base: &Path) -> Result<String> {
-    let target = crate::config::private_target(base, Path::new("cache"))?;
+pub(super) fn import_cache(source: &Path, target: &Path) -> Result<String> {
+    let base = target.parent().context("Missing cache parent directory")?;
+    let name = target.file_name().context("Missing cache directory name")?;
+    let target = crate::config::private_target(base, Path::new(name))?;
     ensure!(
         source.is_absolute() && plain_dir(source) && plain_dir(&source.join("shaders")),
         "Choose a VODKA cache folder containing a regular shaders directory."
@@ -1094,11 +1098,11 @@ fn imports_ini_by_copy_and_refuses_to_overwrite() {
     let source = tmp.path().join("original-bindings.ini");
     let base = tmp.path().join("optimized");
     fs::write(&source, b"A = K\n").unwrap();
-    import_preferences("bindings", &source, &base).unwrap();
+    import_preferences("bindings", &source, &base, &base.join("data")).unwrap();
     let copy = base.join("data/bindings.ini");
     assert_eq!(fs::read(&copy).unwrap(), b"A = K\n");
     fs::write(&copy, b"A = J\n").unwrap();
-    assert!(import_preferences("bindings", &source, &base).is_err());
+    assert!(import_preferences("bindings", &source, &base, &base.join("data")).is_err());
     assert_eq!(fs::read(&copy).unwrap(), b"A = J\n");
     assert_eq!(fs::read(&source).unwrap(), b"A = K\n");
 }
@@ -1110,11 +1114,11 @@ fn import_cache_is_a_separate_copy_and_preserves_existing_cache() {
     let base = tmp.path().join("optimized");
     fs::create_dir_all(source.join("shaders")).unwrap();
     fs::write(source.join("shaders/cache-entry"), b"original").unwrap();
-    import_cache(&source, &base).unwrap();
+    import_cache(&source, &base.join("cache")).unwrap();
     let imported = base.join("cache/shaders/cache-entry");
     assert_eq!(fs::read(&imported).unwrap(), b"original");
     fs::write(&imported, b"optimized").unwrap();
-    assert!(import_cache(&source, &base).is_err());
+    assert!(import_cache(&source, &base.join("cache")).is_err());
     assert_eq!(fs::read(&imported).unwrap(), b"optimized");
     assert_eq!(fs::read(source.join("shaders/cache-entry")).unwrap(), b"original");
 }
@@ -1134,7 +1138,7 @@ fn launcher_import_keeps_the_destination_paths_and_backs_up_preferences() {
     let original_bytes = fs::read(&source).unwrap();
     let target = base.join("launcher-config.json");
     let previous = fs::read(&target).unwrap();
-    import_preferences("launcher", &source, &base).unwrap();
+    import_preferences("launcher", &source, &base, &base.join("data")).unwrap();
     let imported = crate::config::Config::load(&base).unwrap();
     assert_eq!(imported.paths, current.paths);
     assert_eq!(imported.theme.colors["accent"], "#333333");

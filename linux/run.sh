@@ -99,6 +99,20 @@ fi
 # Explicit optional runtime folders, bindings and logs use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
+unset LARP_OPTIMIZED_PROFILE_ROOT
+profile_mode=${LARP_PROFILE:-off}
+if [[ $mode == play && ${profile_mode,,} =~ ^(standard|advanced)$ ]]; then
+    profile_base=${XDG_CONFIG_HOME:-}
+    [[ $profile_base == /* ]] || profile_base=$HOME/.config
+    profile_base=$profile_base/vodka-optimized
+    if [[ -f $root/vodka-optimized-portable.txt && ! -L $root/vodka-optimized-portable.txt ]]; then
+        profile_base=$root/vodka-optimized-state
+    fi
+    # Preserve the path for the core to reject linked report directories.
+    export LARP_OPTIMIZED_PROFILE_ROOT
+    LARP_OPTIMIZED_PROFILE_ROOT=$(wine_path "$profile_base")
+    extra_paths+=("$profile_base")
+fi
 for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_DLSS_INT8_DIR LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_SDL_PATH LARP_MODS_DIR LARP_MNK_BINDINGS LARP_MFG_UNLOCKER LARP_LOG_FILE; do
     value=${!key:-}
     [[ -n $value ]] || continue

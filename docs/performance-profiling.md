@@ -6,7 +6,7 @@ The benchmark measures title frames that reach VODKA's existing F9 frame meter. 
 
 1. In the Windows launcher, open **Settings → Game & Paths** and select **STANDARD** or **ADVANCED** plus a duration of 30, 60, 120 or 300 seconds. Start the game.
 2. Load the scene and press **Ctrl+Shift+F11** while the game window has focus. F9 shows warmup, recording, saving and the result. The default warmup is five seconds. Press the same chord to stop early or cancel warmup.
-3. Wait for **Saved** before closing the game. Open **Open benchmark reports** from the same settings page. The report folder is `benchmarks` in the Optimized profile, independent of custom data or cache locations. Portable Optimized uses the profile alongside its executables when its marker is present.
+3. Wait for **Saved** before closing the game. Open **Open benchmark reports** from the same settings page. The report folder is `benchmarks` in the Optimized profile, independent of custom data or cache locations. Portable Optimized uses the profile alongside its executables when its marker is present. The native Linux launcher stores reports in the `vodka-optimized` XDG configuration directory; the runner maps that directory into the guest.
 
 The chord is distinct from standalone VODKA keys such as F9 and F10. A custom game binding or external software may claim any chord. The profiler reads the key state without consuming it and checks the game window's focus.
 

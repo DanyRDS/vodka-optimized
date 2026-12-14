@@ -29,11 +29,9 @@ async fn change<T: Send + 'static>(
 }
 
 fn private_import_target(state: &Launcher, data_dir: &Path) -> Result<()> {
-    let initial = crate::config::Config::initial(&state.base);
-    ensure!(data_dir == initial.paths.data_dir, "Select the default Optimized data folder before importing");
-    if data_dir.starts_with(&state.base) {
-        crate::config::private_target(&state.base, Path::new("data/7952987A/saves"))?;
-    }
+    let (data, _) = crate::platform::owned_storage(&state.base)?;
+    ensure!(data_dir == data, "Select the default Optimized data folder before importing");
+    crate::config::private_target(&data, Path::new(TITLE).join("saves").as_path())?;
     Ok(())
 }
 

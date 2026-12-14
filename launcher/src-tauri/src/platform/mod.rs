@@ -30,6 +30,15 @@ pub(crate) fn authorize_update() -> Reply<()> {
         Err("Use a verified VODKA Optimized archive".into())
     }
 }
+pub(crate) fn owned_storage(base: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    if base.file_name().is_none_or(|name| name != "vodka-optimized-state") {
+        let env = Environment::capture();
+        return Ok((env.data()?.join("data"), env.xdg("XDG_CACHE_HOME", ".cache")?.join("vodka-optimized")));
+    }
+    Ok((base.join("data"), base.join("cache")))
+}
+
 pub(crate) fn runtime_allowed(id: &str) -> bool {
     cfg!(windows) || id != "agility"
 }
