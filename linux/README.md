@@ -1,4 +1,4 @@
-# VODKA on Linux (experimental)
+# VODKA Optimized on Linux (experimental)
 
 The Linux desktop launcher runs natively with Python and Tk. It starts the Windows runtime with [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher) and Proton, or with a configured Wine prefix. The scripts launch the command-line runtime directly. They do not require WebView2 or the Windows installer. Direct3D 12 runs through [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton). Skip the Windows Agility SDK download on Linux.
 
@@ -22,9 +22,9 @@ cd vodka
 5. Choose **Prepare shaders** before your first session. **Full** checks all available pipelines up front. **Balanced** checks compute and previously used graphics pipelines. **Fast** only translates shaders. Check **Log** for skips or failures. The first run can take a while as umu initializes the prefix and downloads its Steam runtime.
 6. Choose **Play**. Close the game normally before exiting the launcher. A successful setup check or shader pass cannot guarantee gameplay stability. If something goes wrong, use **Log → Save log** to export the last 1,500 lines. Review personal paths before sharing.
 
-The launcher saves choices in `$XDG_CONFIG_HOME/vodka/launcher.json` (usually `~/.config/vodka/launcher.json`). **Inherit** preserves environment variables and in-game settings. Explicit graphics overrides pin the corresponding F10 settings until you switch back to **Inherit**. Use separate prefix directories for each runner. Blank paths use the defaults below. An exported `WINEPREFIX` applies only to the runner selected by `VODKA_RUNNER` in the shell (Proton by default).
+The launcher saves choices in `$XDG_CONFIG_HOME/vodka-optimized/launcher.json` (usually `~/.config/vodka-optimized/launcher.json`). **Inherit** preserves environment variables and in-game settings. Explicit graphics overrides pin the corresponding F10 settings until you switch back to **Inherit**. Use separate prefix directories for each runner. Blank paths use the defaults below. An exported `WINEPREFIX` applies only to the runner selected by `VODKA_RUNNER` in the shell (Proton by default).
 
-**Compatibility** remains experimental. For example, [#1107](https://github.com/skuza-oss/vodka/issues/1107) reported gameplay on a Radeon RX 6700 XT with GE-Proton 11-17 on v0.7.0, along with facial animation problems and a later crash. The Linux launcher does not include the Windows launcher's updater, mod manager or optional runtime downloads. To update, extract the new package separately, retain your prefix, saves and cache, then repeat the checks.
+**Compatibility** remains experimental. For example, [#1107](https://github.com/skuza-oss/vodka-optimized/issues/1107) reported gameplay on a Radeon RX 6700 XT with GE-Proton 11-17 on v0.7.0, along with facial animation problems and a later crash. The Linux launcher does not include the Windows launcher's updater, mod manager or optional runtime downloads. To update, extract the new package separately, retain your prefix, saves and cache, then repeat the checks.
 
 ## Terminal quick start with Proton
 
@@ -50,7 +50,7 @@ Use a dedicated, initialized 64-bit prefix with the standard `Z:` mapping to `/`
 
 ```bash
 export VODKA_RUNNER=wine
-export WINEPREFIX="$HOME/.local/share/vodka/wine"
+export WINEPREFIX="$HOME/.local/share/vodka-optimized/wine"
 # If needed, select an executable with export WINE=/absolute/path/to/wine
 ```
 
@@ -61,7 +61,7 @@ Then use the same setup and run commands above. The wrapper requests native D3D1
 Neither portable archive includes the optional GPU runtimes. Auto uses DLSS where available, then FSR, then the game's own upscaler. For FSR, use a trusted matching pair of Windows x64 files named `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll`. Point to their folder before starting the wrapper.
 
 ```bash
-export LARP_FSR_PATH="$HOME/.local/share/vodka/fsr"
+export LARP_FSR_PATH="$HOME/.local/share/vodka-optimized/fsr"
 bash linux/run.sh --print-env "/path/to/title"
 ```
 
@@ -71,12 +71,12 @@ The graphics driver must expose Shader Model 6.6 and enhanced barriers through v
 
 ## Paths, options and troubleshooting
 
-- Saves default to `$XDG_DATA_HOME/vodka/data` (usually `~/.local/share/vodka/data`). The default prefix is a sibling named `proton` or `wine`. Cache defaults to `$XDG_CACHE_HOME/vodka` (usually `~/.cache/vodka`). Keep saves, prefix and cache separate and outside the source tree. Back up saves before changing builds or runners.
+- Saves default to `$XDG_DATA_HOME/vodka-optimized/data` (usually `~/.local/share/vodka-optimized/data`). The default prefix is a sibling named `proton` or `wine`. Cache defaults to `$XDG_CACHE_HOME/vodka-optimized` (usually `~/.cache/vodka-optimized`). Keep saves, prefix and cache separate and outside the source tree. Back up saves before changing builds or runners.
 - Set `LARP_LINUX_DATA`, `LARP_LINUX_CACHE` and `WINEPREFIX` to absolute Linux directories to override these defaults. The wrapper also accepts absolute Linux paths in `LARP_DATA_DIR` and `LARP_CACHE_DIR`. It converts paths to Windows syntax before launching. Avoid colons and backslashes in Linux filenames.
 - Set `LARP_GAME_EXE` to reuse a game path. Put runtime options after `--`. For example, `LARP_FRAME_RATE=60 bash linux/run.sh "$LARP_GAME_EXE" -- --console series-s`. Output and exit status go directly to your terminal. For logs, append `>>"$HOME/vodka.log" 2>&1`.
 - For missing imports, check the complete archive and the chosen runner's x64 libraries. For shader errors, check the matching `shader-replace/` folder and verified compiler. Use a fresh folder if an existing DLL conflicts. An SDK cabinet warning about extra bytes at the end can occur during extraction. Both hashes must pass.
-- If the log says `Load4` is missing on `RWByteAddressBuffer` while compiling `copies of positions`, check which shader compiler Wine loaded. Run `bash linux/setup.sh --check` from the extracted archive. If the compiler is missing, use `bash linux/setup.sh --install-compiler`, then launch through `linux/run.sh`. It requests the native compiler for that launch only. The expected x64 DLL SHA-256 is `3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914`. With hardware ray tracing enabled and supported, look for `host ray tracing: on` in the startup log. See [the Proton report in #3](https://github.com/skuza-oss/vodka/issues/3).
-- For a vkd3d-proton shader translation failure, try the experimental `LARP_LOOP_SHAPE=1` on a build that includes [#745](https://github.com/skuza-oss/vodka/pull/745). This changes shader translation and may rebuild caches. Unset it to restore the default. Include the runner, GPU, driver and terminal output when reporting a problem.
+- If the log says `Load4` is missing on `RWByteAddressBuffer` while compiling `copies of positions`, check which shader compiler Wine loaded. Run `bash linux/setup.sh --check` from the extracted archive. If the compiler is missing, use `bash linux/setup.sh --install-compiler`, then launch through `linux/run.sh`. It requests the native compiler for that launch only. The expected x64 DLL SHA-256 is `3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914`. With hardware ray tracing enabled and supported, look for `host ray tracing: on` in the startup log. See [the Proton report in #3](https://github.com/skuza-oss/vodka-optimized/issues/3).
+- For a vkd3d-proton shader translation failure, try the experimental `LARP_LOOP_SHAPE=1` on a build that includes [#745](https://github.com/skuza-oss/vodka-optimized/pull/745). This changes shader translation and may rebuild caches. Unset it to restore the default. Include the runner, GPU, driver and terminal output when reporting a problem.
 
 ## Build from a source checkout
 
@@ -91,4 +91,4 @@ The dependency check reports the required Rust toolchain and target if missing. 
 
 Run `python3 -B linux/launcher.py` from the source root for the desktop UI. Test it with `xvfb-run -a python3 -B -m unittest discover -s linux/tests`. Windows release builders can add `-WithLinux` to `scripts/build-release.ps1` to include the Linux archive and its checksum. To package an existing matching portable build separately, run `python3 -B linux/package.py /path/to/vodka-win64 /path/to/vodka-linux-x86_64.tar.gz` from the matching source checkout.
 
-Thanks to [HadesX23](https://github.com/skuza-oss/vodka/pull/1103) for the GE-Proton selection improvements and [XiRIseven](https://github.com/skuza-oss/vodka/pull/204) for the Proton launch flow, compiler source, Opus cross-build fixes and NVIDIA testing, [LarpCity](https://github.com/larpcity/larp) for the original Linux scripts, portastorta for independent build testing and theolindqvistcode for the Wine GPU and shader investigations ([#745](https://github.com/skuza-oss/vodka/pull/745), [#746](https://github.com/skuza-oss/vodka/pull/746)).
+Thanks to [HadesX23](https://github.com/skuza-oss/vodka-optimized/pull/1103) for the GE-Proton selection improvements and [XiRIseven](https://github.com/skuza-oss/vodka-optimized/pull/204) for the Proton launch flow, compiler source, Opus cross-build fixes and NVIDIA testing, [LarpCity](https://github.com/larpcity/larp) for the original Linux scripts, portastorta for independent build testing and theolindqvistcode for the Wine GPU and shader investigations ([#745](https://github.com/skuza-oss/vodka-optimized/pull/745), [#746](https://github.com/skuza-oss/vodka-optimized/pull/746)).

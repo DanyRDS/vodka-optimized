@@ -2419,8 +2419,10 @@ function drawSettingsTabContent(): void {
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
-            <span class="setting-label">${tx('VODKA version')}</span>
-            <p class="setting-desc"><bdi dir="ltr">v${esc(boot.appVersion)}</bdi></p>
+            <span class="setting-label">VODKA Optimized</span>
+            <p class="setting-desc">Upstream <bdi dir="ltr">v${esc(boot.appVersion)}</bdi></p>
+            <p class="setting-desc">Build ID <bdi dir="ltr">${esc(boot.buildId)}</bdi></p>
+            ${boot.commitSha ? `<p class="setting-desc">SHA <bdi dir="ltr">${esc(boot.commitSha)}</bdi></p>` : ''}
           </div>
         </div>
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
@@ -2431,13 +2433,17 @@ function drawSettingsTabContent(): void {
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
             <div class="setting-info">
-              <span class="setting-label">${tx('Coming from LarpCity?')}</span>
+              <span class="setting-label">${tx('Import from VODKA or LarpCity')}</span>
               <p class="setting-desc">${tx('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}</p>
             </div>
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-action="show-saves">
                 ${icons.folder}<span>${tx('Import saves')}</span>
               </button>
+              <button type="button" class="btn sm" data-action="import-settings-ini">Copy Settings.ini</button>
+              <button type="button" class="btn sm" data-action="import-bindings-ini">Copy Bindings.ini</button>
+              <button type="button" class="btn sm" data-action="import-launcher-preferences">Copy launcher preferences</button>
+              <button type="button" class="btn sm" data-action="import-compatible-cache">Copy compatible cache</button>
             </div>
           </div>
           ${isNvidiaGpu() ? `<div class="setting-row">
@@ -3221,7 +3227,11 @@ async function savePath(key: keyof Paths | 'mfgUnlocker', value: string, edit?: 
   }
   let saved = false
   try {
-    await invoke<void>('check_path', { key, path: value })
+    const warning = await invoke<string | null>('check_path', { key, path: value })
+    if (warning && !window.confirm(backendText(warning))) {
+      syncInput(previous)
+      return false
+    }
     if (revision === updateRevision && (key === 'dataDir' || key === 'bindings' || key === 'gameDir')) {
       await flushPendingWrites()
     }
@@ -3811,12 +3821,12 @@ function renderSaves(): string {
             </article>`
         })
         .join('')
-    : `<div class="empty-state">${saveSources === null ? t('Looking for LarpCity saves…') : t('No LarpCity saves found automatically. Pick the LarpCity folder (the one with larp.exe or its data folder).')}</div>`
+    : `<div class="empty-state">${saveSources === null ? t('Looking for saves…') : t('Choose the original installation or its data folder to find saves.')}</div>`
   return `
     <section class="runtimes-header-bar">
       <div class="runtimes-summary">
         <div class="runtimes-summary-top">
-          <h2 class="card-title" id="saves-heading" tabindex="-1">${tx('Coming from LarpCity?')}</h2>
+          <h2 class="card-title" id="saves-heading" tabindex="-1">${tx('Import from VODKA or LarpCity')}</h2>
         </div>
         <p class="runtime-detail">${tx('Save destination')} <bdi dir="ltr" class="mod-path">${esc(dataDir)}</bdi></p>
         <p class="runtime-detail">${tx('Bring your story saves over. Your current VODKA saves are backed up first, never deleted.')}</p>
@@ -4102,8 +4112,48 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         el('saves-heading')?.scrollIntoView({ block: 'start' })
       }
       break
+    case 'import-settings-ini':
+    case 'import-bindings-ini':
+    case 'import-launcher-preferences':
+    case 'import-compatible-cache': {
+      const kind = name === 'import-compatible-cache' ? 'cache'
+        : name === 'import-launcher-preferences' ? 'launcher'
+        : name === 'import-settings-ini' ? 'settings' : 'bindings'
+      if (setupBusy || isBusyProcess()) break
+      const source = await open({
+        title: kind === 'cache' ? 'Select a compatible cache folder' : 'Select the settings file to copy',
+        directory: kind === 'cache',
+        multiple: false,
+        filters: kind === 'cache' ? undefined : [{ name: 'Settings', extensions: [kind === 'launcher' ? 'json' : 'ini'] }],
+      })
+      if (typeof source !== 'string' || setupBusy || isBusyProcess()) break
+      if (kind === 'cache' && !window.confirm(
+        'Copy cache entries only from a compatible VODKA version on the same GPU, driver and rendering setup. Continue?',
+      )) break
+      if (kind === 'launcher' && !window.confirm(
+        'Copy launcher preferences, preserve your paths and back up the current configuration?',
+      )) break
+      setupBusy = 'optimized-import'
+      try {
+        await flushPendingWrites()
+        const result = await invoke<string>('import_optimized_data', { kind, source })
+        if (kind === 'launcher') {
+          window.alert(result)
+          window.location.reload()
+        } else {
+          if (kind === 'settings') await refreshSettings()
+          if (kind === 'bindings') await refreshBindings()
+          setNotice(result)
+        }
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        setupBusy = null
+      }
+      break
+    }
     case 'saves-browse': {
-      const chosen = await open({ title: t('Select your LarpCity folder'), directory: true, multiple: false })
+      const chosen = await open({ title: t('Select your original VODKA or LarpCity folder'), directory: true, multiple: false })
       if (typeof chosen === 'string') {
         savesExtra = chosen
         saveSources = null
@@ -4843,7 +4893,7 @@ function mountShell(): void {
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
           <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
+            <span class="wordmark-name" data-tauri-drag-region>VODKA Optimized</span>
             <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">

@@ -25,7 +25,7 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 Open [Actions → VODKA Optimized portable Windows build](https://github.com/DanyRDS/vodka-optimized/actions/workflows/optimized-windows.yml) and download the artifact from a successful run. The artifact includes `vodka-win64.zip`, `SHA256SUMS.txt` and `BUILD-INFO.json` with the version, tested commit and build ID. Compare the listed hash with `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the verified ZIP to a dedicated writable folder outside the game directory. The CI ZIP includes Microsoft's Direct3D 12 Agility SDK. Optional GPU and controller runtimes are available in the launcher.
 
-To keep launcher settings beside the executable, create an empty file named `vodka-portable.txt` next to `vodka-launcher.exe` before first launch. Existing saves and settings stay where they are.
+To keep launcher settings beside the executable, create an empty file named `vodka-optimized-portable.txt` next to `vodka-launcher.exe` before first launch. Portable data is stored in `vodka-optimized-state`.
 
 New installations follow the Windows display language. Choose **Settings → Game & Paths → Launcher Language** to switch languages or return to **System Default**. This setting only changes the launcher. The game has its own text and subtitle setting.
 
@@ -66,7 +66,7 @@ $env:LARP_FRAME_RATE = '60'
 .\vodka.exe run 'F:\Games\Xbox Series Title\game_scarlett_master.exe' --execute --console series-s
 ```
 
-Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
+Run `.\vodka.exe config` to see the active data and cache paths. Windows defaults are under `%LOCALAPPDATA%\app.danyrds.vodka.optimized`. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` for explicit overrides. See [Optimized development and migration](docs/optimized-development.md) for installation, imports and rollback.
 
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 

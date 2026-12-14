@@ -482,7 +482,7 @@ fn prepare_command_for_adapter(
                 Path::new(""),
                 &paths.game_dir,
                 &paths.data_dir,
-                root,
+                &paths.data_dir,
                 None,
                 |file| {
                     if !file.is_file()
@@ -498,9 +498,8 @@ fn prepare_command_for_adapter(
             )
             .ok()
         };
-        if let Some(bindings) = bindings_file {
-            child.env("LARP_MNK_BINDINGS", bindings);
-        }
+        let bindings = bindings_file.unwrap_or_else(|| paths.data_dir.join("bindings.ini"));
+        child.env("LARP_MNK_BINDINGS", bindings);
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
     }
 
@@ -1306,7 +1305,7 @@ impl Runner {
                             "NVIDIA shader profile requires administrator rights".into()
                         } else {
                             let (message, startup_error) =
-                                diagnose_exit(kind, &report, &root, &config.paths.data_dir);
+                                diagnose_exit(kind, &report, &config.paths.data_dir);
                             output.status.startup_error = startup_error;
                             if let Some(hint) =
                                 report.diagnostics.archive_hint(kind, report.exit.code())
@@ -1546,12 +1545,12 @@ fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
         })
 }
 
-fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
+fn crash_tail(report: &RunReport, data_dir: &Path) -> String {
     // Prefer the child's own output. It survives a fault before the file was flushed.
     if !report.diagnostics.fault.is_empty() {
         return report.diagnostics.fault.join("\n");
     }
-    [data_dir, root]
+    [data_dir]
         .into_iter()
         .filter(|dir| !dir.as_os_str().is_empty())
         .find_map(|dir| {
@@ -1569,10 +1568,9 @@ fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
 fn diagnose_exit(
     kind: Kind,
     report: &RunReport,
-    root: &Path,
     data_dir: &Path,
 ) -> (String, Option<StartupError>) {
-    let tail = crash_tail(report, root, data_dir);
+    let tail = crash_tail(report, data_dir);
     let code = report.exit.code();
     let diagnostics = &report.diagnostics;
     // Keep the original diagnosis in launcher.log even when the UI offers recovery.
@@ -2309,7 +2307,7 @@ mod tests {
             compatibility_mode: false,
             diagnostics: diagnostics(&[PIECES]),
         };
-        let diagnose = || diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""));
+        let diagnose = || diagnose_exit(Kind::Play, &report, temp.path());
         let log = data.join("crashes.log");
         fs::write(
             &log,
@@ -2475,7 +2473,7 @@ mod tests {
             report
                 .diagnostics
                 .observe(Kind::Play, &stdout, &stdout.text.to_ascii_lowercase());
-            diagnose_exit(Kind::Play, &report, Path::new(""), temp.path())
+            diagnose_exit(Kind::Play, &report, temp.path())
         };
         let reset = GPU_HUNG.replace("887A0006", "887A0007");
         let stale =
@@ -3187,7 +3185,7 @@ mod tests {
                 .and_then(|(_, v)| v.map(PathBuf::from))
                 .unwrap()
         };
-        let default = game.join("bindings.ini");
+        let default = config.paths.data_dir.join("bindings.ini");
         assert_eq!(selected(&config), default);
         assert!(default.is_file() && !config.paths.bindings.exists());
         fs::write(&default, b"existing custom bindings").unwrap();
@@ -3234,9 +3232,7 @@ mod tests {
         let in_game = game.join("bindings.ini");
         let in_data = config.paths.data_dir.join("bindings.ini");
 
-        // A game folder that takes no bindings.ini (a folder of that name stands in
-        // for a read-only one): Play makes the defaults in the data folder, and the
-        // Keybinds tab edits them there.
+        // An unrelated file or directory in the game does not affect the Optimized default.
         fs::create_dir(&in_game).unwrap();
         assert_eq!(play(), in_data);
         assert_eq!(tab(), in_data);
@@ -3249,10 +3245,11 @@ mod tests {
         assert!(!in_game.exists());
         assert_eq!(fs::read(&in_data).unwrap(), b"edited bindings");
 
-        // A file in the game folder comes first for both.
+        // Original bindings remain untouched.
         fs::write(&in_game, b"custom bindings").unwrap();
-        assert_eq!(play(), in_game);
-        assert_eq!(tab(), in_game);
+        assert_eq!(play(), in_data);
+        assert_eq!(tab(), in_data);
+        assert_eq!(fs::read(&in_game).unwrap(), b"custom bindings");
     }
 
     #[test]

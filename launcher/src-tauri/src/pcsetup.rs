@@ -961,27 +961,9 @@ pub struct SaveSource {
     pub newest: u64,
 }
 
-/// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
-/// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). VODKA's own `current` is left out.
+/// Inspect only a folder the user explicitly chose for import.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
-    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
-        for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
-                continue;
-            }
-            for sub in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
-                candidates.push((sub.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
-                for deeper in fs::read_dir(sub.path()).into_iter().flatten().flatten() {
-                    candidates.push((deeper.path().join("data"), entry.file_name().to_string_lossy().into_owned()));
-                }
-            }
-        }
-    }
-    collect_sources(current, candidates, extra)
+    collect_sources(current, Vec::new(), extra)
 }
 
 fn chosen_data_dirs(folder: &Path) -> impl Iterator<Item = PathBuf> {

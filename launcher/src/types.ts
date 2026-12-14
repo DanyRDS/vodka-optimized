@@ -95,6 +95,8 @@ export interface Definition {
 
 export interface Bootstrap {
   appVersion: string
+  buildId: string
+  commitSha: string | null
   systemLanguage: string | null
   config: Config
   configPath: string

@@ -257,18 +257,19 @@ fn http_client(_timeout: Duration) -> Result<Client> {
 }
 
 #[test]
-fn optimized_build_cannot_create_a_release_http_client() {
+fn optimized_update_scenarios_all_stop_before_network_access() {
     assert!(http_client(Duration::from_secs(1)).is_err());
-}
-
-/// The old launcher can still be running when the new one starts. Retry
-/// cleanup on the next launch, without treating arbitrary .old files as ours.
-pub fn cleanup_old_launcher() {
-    if let Ok(exe) = std::env::current_exe() {
-        cleanup_backup(&append_suffix(&exe, ".old"));
+    for error in [
+        check().unwrap_err(),
+        previous_releases().unwrap_err(),
+        release_to_install(None).unwrap_err(),
+        release_to_install(Some("v0.6.2")).unwrap_err(),
+    ] {
+        assert!(format!("{error:#}").contains("In-app updates are disabled"));
     }
 }
 
+#[cfg(test)]
 fn cleanup_backup(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.is_file()
@@ -280,6 +281,7 @@ fn cleanup_backup(path: &Path) {
     }
 }
 
+#[cfg(test)]
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
@@ -576,12 +578,16 @@ impl UpdateTarget<'_> {
     }
 }
 
+fn release_to_install(version: Option<&str>) -> Result<UpdateInfo> {
+    match version {
+        Some(tag) => history::rollback(tag),
+        None => check(),
+    }
+}
+
 /// Resolve the selected tag again. Only the official release hosts determine what to install.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let mut info = match version {
-        Some(tag) => history::rollback(tag)?,
-        None => check()?,
-    };
+    let mut info = release_to_install(version)?;
     if version.is_none() && !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }

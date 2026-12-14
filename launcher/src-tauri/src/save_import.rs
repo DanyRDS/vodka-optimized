@@ -14,6 +14,10 @@ use anyhow::{Context, Result, bail, ensure};
 #[path = "../../../crates/larp-hle/src/modules/xgamesave/layout.rs"]
 pub(crate) mod save_layout;
 
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+    save_layout::linked(meta)
+}
+
 pub(crate) const TITLE: &str = "7952987A";
 
 use save_layout::linked;
@@ -217,7 +221,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
             let metadata = entry.metadata()?;
             if linked(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
                 bail!(
-                    "Choose a plain copy of your saves without links or special files. Found {}",
+                    "Choose a plain folder without links or special files. Found {}",
                     entry.path().display()
                 );
             }
@@ -237,7 +241,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
                     .with_context(|| format!("Creating {}", target.display()))?;
                 let bytes = io::copy(&mut input, &mut output)
                     .with_context(|| format!("Copying {}", source.display()))?;
-                ensure!(bytes == metadata.len(), "Save changed while copying {}", source.display());
+                ensure!(bytes == metadata.len(), "Source changed while copying {}", source.display());
                 copied += 1;
             }
         }
@@ -286,6 +290,66 @@ pub(crate) fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
         )
     });
     Ok(format!("Imported {copied} save files.{note}"))
+}
+
+pub(super) fn import_preferences(kind: &str, source: &Path, base: &Path) -> Result<String> {
+    let relative = match kind {
+        "settings" => "data/7952987A/settings.ini",
+        "bindings" => "data/bindings.ini",
+        "launcher" => "launcher-config.json",
+        _ => bail!("Unknown settings type"),
+    };
+    let target = crate::config::private_target(base, Path::new(relative))?;
+    ensure!(source.is_absolute() && data_file(source), "Choose a regular local settings file.");
+    let bytes = fs::read(source)?;
+    ensure!(!bytes.contains(&0), "The settings file must be text.");
+    let parent = target.parent().context("Missing destination folder")?;
+    fs::create_dir_all(parent)?;
+
+    if kind == "launcher" {
+        let mut incoming: crate::config::Config =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+                .context("Reading the source launcher settings")?;
+        let current = crate::config::Config::load(base)?;
+        incoming.paths = current.paths;
+        incoming.launch.mfg_unlocker = current.launch.mfg_unlocker;
+        incoming.validate()?;
+        let mut backup_path = None;
+        if target.try_exists()? {
+            ensure!(fs::canonicalize(source)? != fs::canonicalize(&target)?, "Choose a different source file.");
+            let mut backup = tempfile::Builder::new()
+                .prefix("launcher-config-backup-").suffix(".json").tempfile_in(parent)?;
+            io::copy(&mut fs::File::open(&target)?, &mut backup)?;
+            let (_, path) = backup.keep()?;
+            backup_path = Some(path);
+        }
+        incoming.save(base)?;
+        return Ok(backup_path.map_or_else(
+            || "Imported launcher preferences.".into(),
+            |path| format!("Imported launcher preferences. Previous preferences saved in {}.", path.display()),
+        ));
+    }
+
+    crate::settings::stage_write(&target, &bytes)?
+        .persist_noclobber(&target)
+        .with_context(|| format!("{} already exists or cannot be created. Back it up and move it aside before importing.", target.display()))?;
+    Ok(format!("Copied settings to {}.", target.display()))
+}
+
+pub(super) fn import_cache(source: &Path, base: &Path) -> Result<String> {
+    let target = crate::config::private_target(base, Path::new("cache"))?;
+    ensure!(source.is_absolute() && plain_dir(source), "Choose a regular cache folder.");
+    ensure!(!target.try_exists()?, "The Optimized cache already exists. Move it aside before importing.");
+    let source = fs::canonicalize(source)?;
+    let parent = base.ancestors().find(|path| path.exists()).context("Missing destination drive")?;
+    ensure!(!fs::canonicalize(parent)?.starts_with(&source), "Choose a cache folder separate from the Optimized profile.");
+    fs::create_dir_all(base)?;
+    let staging = tempfile::tempdir_in(base)?;
+    let staged = staging.path().join("cache");
+    let copied = copy_tree(&source, &staged).context("Copying the cache")?;
+    ensure!(copied > 0, "The source cache is empty.");
+    fs::rename(staged, &target).context("Installing the copied cache")?;
+    Ok(format!("Copied {copied} cache files into {}.", target.display()))
 }
 
 fn install_staged_saves(staged: &Path, title: &Path) -> Result<Option<PathBuf>> {
@@ -792,4 +856,61 @@ mod tests {
         assert!(import_saves(&source, &current).is_err());
         assert_unchanged(&title);
     }
+}
+
+#[test]
+fn imports_ini_by_copy_and_refuses_to_overwrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("original-bindings.ini");
+    let base = tmp.path().join("optimized");
+    fs::write(&source, b"A = K\n").unwrap();
+    import_preferences("bindings", &source, &base).unwrap();
+    let copy = base.join("data/bindings.ini");
+    assert_eq!(fs::read(&copy).unwrap(), b"A = K\n");
+    fs::write(&copy, b"A = J\n").unwrap();
+    assert!(import_preferences("bindings", &source, &base).is_err());
+    assert_eq!(fs::read(&copy).unwrap(), b"A = J\n");
+    assert_eq!(fs::read(&source).unwrap(), b"A = K\n");
+}
+
+#[test]
+fn import_cache_is_a_separate_copy_and_preserves_existing_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("original/cache");
+    let base = tmp.path().join("optimized");
+    fs::create_dir_all(source.join("shaders")).unwrap();
+    fs::write(source.join("shaders/cache-entry"), b"original").unwrap();
+    import_cache(&source, &base).unwrap();
+    let imported = base.join("cache/shaders/cache-entry");
+    assert_eq!(fs::read(&imported).unwrap(), b"original");
+    fs::write(&imported, b"optimized").unwrap();
+    assert!(import_cache(&source, &base).is_err());
+    assert_eq!(fs::read(&imported).unwrap(), b"optimized");
+    assert_eq!(fs::read(source.join("shaders/cache-entry")).unwrap(), b"original");
+}
+
+#[test]
+fn launcher_import_keeps_the_destination_paths_and_backs_up_preferences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("optimized");
+    let mut current = crate::config::Config::initial(&base);
+    current.paths.game_dir = tmp.path().join("optimized-game");
+    current.save(&base).unwrap();
+    let original = tmp.path().join("original");
+    let mut incoming = crate::config::Config::initial(&original);
+    incoming.theme.colors.insert("accent".into(), "#333333".into());
+    incoming.save(&original).unwrap();
+    let source = original.join("launcher-config.json");
+    let original_bytes = fs::read(&source).unwrap();
+    let target = base.join("launcher-config.json");
+    let previous = fs::read(&target).unwrap();
+    import_preferences("launcher", &source, &base).unwrap();
+    let imported = crate::config::Config::load(&base).unwrap();
+    assert_eq!(imported.paths, current.paths);
+    assert_eq!(imported.theme.colors["accent"], "#333333");
+    assert_eq!(fs::read(source).unwrap(), original_bytes);
+    assert!(fs::read_dir(base).unwrap().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("launcher-config-backup-")
+            && fs::read(entry.path()).is_ok_and(|bytes| bytes == previous)
+    }));
 }

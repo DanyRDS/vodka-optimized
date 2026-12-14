@@ -132,12 +132,16 @@ check_wine_dll() {
 
 runner_paths() {
     local base
-    base=${XDG_DATA_HOME:-$HOME/.local/share}/vodka
+    base=${XDG_DATA_HOME:-$HOME/.local/share}/vodka-optimized
     data=$(state_path "${LARP_LINUX_DATA:-${LARP_DATA_DIR:-$base/data}}")
-    cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka}}")
+    cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-optimized}}")
     runner=${VODKA_RUNNER:-proton}
+    local custom_prefix=${WINEPREFIX:-}
     WINEPREFIX=$(state_path "${WINEPREFIX:-$base/$runner}")
     export WINEPREFIX
+    if [[ -n ${LARP_LINUX_DATA:-${LARP_DATA_DIR:-}}${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-}}$custom_prefix ]]; then
+        printf '%s\n' 'VODKA Optimized: custom data, cache or prefix directories may be shared with original VODKA.' >&2
+    fi
     [[ $data/ != "$cache/"* && $cache/ != "$data/"* ]] ||
         die 'Choose separate directories for saves and cache.'
     [[ $WINEPREFIX/ != "$cache/"* && $WINEPREFIX/ != "$data/"* &&

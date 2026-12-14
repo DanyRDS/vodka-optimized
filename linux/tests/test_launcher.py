@@ -19,6 +19,16 @@ class SettingsTests(unittest.TestCase):
         self.values = launcher.settings(self.path)
         self.values.update(game="/media/My drive/$(example) ; test", runner="Proton")
 
+    def test_uses_optimized_config_without_opening_legacy_config(self):
+        config_home = self.path.parent.parent
+        self.path.parent.mkdir()
+        self.path.write_text('{"frame_generation": "4x"}')
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config_home)}):
+            private = launcher.config_path()
+            self.assertEqual(private, config_home / "vodka-optimized" / "launcher.json")
+            self.assertNotEqual(launcher.settings(private)["frame_generation"], "4x")
+            self.assertEqual(self.path.read_text(), '{"frame_generation": "4x"}')
+
     def test_atomic_settings(self):
         launcher.save(self.path, self.values)
         self.assertEqual(launcher.settings(self.path), self.values)

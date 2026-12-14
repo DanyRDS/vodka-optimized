@@ -217,6 +217,35 @@ try {
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+    # Offline stand-in for the publisher-verified downloader. Exercise the
+    # real packager's switch, allowlist and checksum without any network.
+    Set-FixtureFile 'scripts/get-runtimes.ps1' @'
+param([string]$Destination, [string[]]$Components)
+if ($Components.Count -ne 1 -or $Components[0] -cne 'D3D12') { throw 'Unexpected runtime selection.' }
+foreach ($name in 'D3D12Core.dll', 'LICENSE.txt', 'LICENSE-CODE.txt') {
+    [IO.File]::WriteAllText((Join-Path $Destination "D3D12\$name"), "verified $name")
+}
+'@
+    & $packager -TargetDir $target -SkipBuild -SkipInstaller -IncludeD3D12Runtime -AllowDirty
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $runtimeEntries = @('D3D12/D3D12Core.dll', 'D3D12/LICENSE.txt', 'D3D12/LICENSE-CODE.txt')
+        if (Compare-Object $runtimeEntries @($archive.Entries.FullName -like 'D3D12/*')) {
+            throw 'Wrong D3D12 archive entries.'
+        }
+        foreach ($name in $runtimeEntries) {
+            $reader = [IO.StreamReader]::new($archive.GetEntry($name).Open())
+            try {
+                if ($reader.ReadToEnd() -cne "verified $([IO.Path]::GetFileName($name))") {
+                    throw "Incorrect runtime content for $name."
+                }
+            } finally { $reader.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+    $sums = [IO.File]::ReadAllText((Join-Path $fixture 'dist\SHA256SUMS.txt')).Trim()
+    if ($sums -ne "$((Get-FileHash -LiteralPath $zip).Hash)  vodka-win64.zip") {
+        throw 'D3D12 package is missing from the final checksum.'
+    }
     Write-Host 'Release packaging checks passed.'
 } finally {
     if ((Test-Path -LiteralPath $fixture) -and (Resolve-Path -LiteralPath $fixture).ProviderPath -eq $fixture -and

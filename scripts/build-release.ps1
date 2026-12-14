@@ -257,6 +257,7 @@ if ($SkipBuild) {
         CARGO_ENCODED_RUSTFLAGS = $null
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
+        VODKA_COMMIT_SHA = $commit
     } { cargo build --release --locked }
 }
 
