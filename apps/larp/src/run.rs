@@ -48,6 +48,7 @@ pub fn run(
     if execute && mode != larp_gpu::profile::Mode::Off {
         match larp_core::config::benchmark_profile() {
             Ok(root) => larp_gpu::profile::configure(mode, root, larp_gpu::profile::Metadata {
+                recording_priority: larp_hle::modules::placement::recording_priority_observed,
                 upstream: env!("VODKA_UPSTREAM_VERSION"),
                 build: env!("VODKA_BUILD_ID"),
                 commit: option_env!("VODKA_COMMIT_SHA"),

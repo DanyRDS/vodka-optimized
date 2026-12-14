@@ -219,7 +219,7 @@ impl Session {
 
         let stats = FrameStats::new(self.frames.iter().map(|&(_, _, ms)| ms).collect());
         let vram = self.windows.iter().filter_map(|(_, m)| m.usage).max();
-        let ram = self.windows.iter().filter_map(|(_, m)| m.process_working_set).max();
+        let peak_process_ram = self.windows.iter().filter_map(|(_, m)| m.process_working_set).max();
         let duration = (now - self.start).as_secs_f64();
         let display = self.windows.iter().rev().find_map(|(w, _)| w.dimensions);
         let gpu_ms = self.queues.each_mut().map(Queue::union_ms);
@@ -235,10 +235,10 @@ impl Session {
         writeln!(header, "  \"game_version\": {}, \"console_preset\": {},",
             string_or_null(metadata.game), json(metadata.console))?;
         let adapter = if self.windows.is_empty() { None } else { crate::host::host().and_then(|host| host.profile_adapter()) };
-        let (cpu, ram) = machine();
+        let (cpu, installed_ram) = machine();
         writeln!(header, "  \"gpu\": {}, \"cpu\": {}, \"installed_ram_bytes\": {}, \"dedicated_vram_bytes\": {},",
             string_or_null(adapter.as_ref().map(|(name, _)| name.as_str())),
-            string_or_null(cpu.as_deref()), optional(ram, "null"),
+            string_or_null(cpu.as_deref()), optional(installed_ram, "null"),
             optional(adapter.map(|(_, bytes)| bytes), "null"))?;
         let driver = if self.windows.is_empty() { None } else {
             crate::host::host().and_then(|host| host.profile_driver_version())
@@ -254,7 +254,7 @@ impl Session {
             requested("LARP_RR", &["0", "1", "on", "off", "true", "false"]),
             preset_requested("LARP_RR_PRESET"),
             requested("LARP_RT", &["hardware", "off"]),
-            flags_json(crate::perf_flags::profile_flags().iter().map(|(key, _)| (*key, requested_flag(key)))))?;
+            flags_json(requested_flags()))?;
         let first = self.windows.first().map(|(_, m)| &m.effective);
         let last = self.windows.last().map(|(_, m)| &m.effective);
         let changes = self.windows.windows(2).filter(|pair| pair[0].1.effective != pair[1].1.effective).count();
@@ -303,7 +303,7 @@ impl Session {
         writeln!(header, "  \"gpu_queue_timestamp_hz\": {{\"direct\": {}, \"compute\": {}, \"copy\": null}},",
             optional(clocks[0], "null"), optional(clocks[1], "null"))?;
         writeln!(header, "  \"gpu_queued_busy_percent\": {}, \"cpu_submission_preparation_ms_per_frame\": {}, \"vram_sampled_peak_bytes\": {}, \"process_working_set_sampled_peak_bytes\": {},",
-            float(busy, "null"), float(cpu_prep, "null"), optional(vram, "null"), optional(ram, "null"))?;
+            float(busy, "null"), float(cpu_prep, "null"), optional(vram, "null"), optional(peak_process_ram, "null"))?;
         stats.write(&mut header)?;
         writeln!(header, "}}")?;
         header.flush()?;
@@ -492,7 +492,7 @@ pub(super) struct Effective {
     rt: Option<&'static str>,
     interval_us: Option<u64>,
     sync_interval: Option<u32>,
-    flags: [(&'static str, Option<bool>); 5],
+    flags: Vec<(&'static str, Flag)>,
 }
 
 impl Effective {
@@ -506,7 +506,7 @@ impl Effective {
         Self {
             upscaler: crate::dlss::profile_taken(), rr, fg, rt: crate::rt::profile_mode(),
             interval_us: crate::frame::profile_interval_us(), sync_interval,
-            flags: crate::perf_flags::profile_flags(),
+            flags: effective_flags(),
         }
     }
 
@@ -522,7 +522,7 @@ impl Effective {
             bool_or_null(self.rr), optional(rr_preset, "null"), string_or_null(fg),
             optional(multiplier.flatten().map(u64::from), "null"), string_or_null(self.rt),
             float(hz, "null"), optional(self.interval_us, "null"), optional(self.sync_interval.map(u64::from), "null"),
-            flags_json(self.flags))
+            flags_json(self.flags.iter().copied()))
     }
 }
 
@@ -534,13 +534,83 @@ fn bool_or_null(state: Option<bool>) -> &'static str {
     }
 }
 
-fn requested_flag(key: &str) -> Option<bool> {
-    let value = std::env::var(key).ok()?;
-    Some(!matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+#[derive(Clone, Copy, PartialEq)]
+enum Flag {
+    Bool(Option<bool>),
+    Number(Option<u64>),
+    Mode(Option<&'static str>),
 }
 
-fn flags_json(flags: impl IntoIterator<Item = (&'static str, Option<bool>)>) -> String {
-    let entries: Vec<_> = flags.into_iter().map(|(key, value)| format!("{}:{}", json(key), bool_or_null(value))).collect();
+const EXTRA_FLAGS: [&str; 7] = [
+    "LARP_RECORD_PRIORITY",
+    "LARP_TEXTURE_AT_CACHE",
+    "LARP_RT_FAST_TRACE",
+    "LARP_TEX_BLOCK_MB",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+];
+
+fn requested_extra_flag(key: &str, raw: Option<&str>) -> Flag {
+    let raw = raw.map(str::trim);
+    match key {
+        "LARP_RECORD_PRIORITY" | "LARP_TEXTURE_AT_CACHE" => Flag::Bool(raw.map(|value| {
+            value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+        })),
+        "LARP_RT_FAST_TRACE" => Flag::Mode(raw.map(|value| match value {
+            "0" | "off" => "off",
+            "all" | "blas" => "all",
+            _ => "top",
+        })),
+        "LARP_SEND_AS_PREPARED" => Flag::Mode(raw.map(|value| match value.to_ascii_lowercase().as_str() {
+            "0" | "off" => "off",
+            "report" => "report",
+            _ => "live",
+        })),
+        _ => {
+            let number = raw.and_then(|value| value.parse::<u64>().ok());
+            Flag::Number(if key == "LARP_TEX_BLOCK_MB" {
+                number.filter(|mb| (8..=256).contains(mb))
+            } else {
+                number
+            })
+        }
+    }
+}
+
+fn requested_flags() -> impl Iterator<Item = (&'static str, Flag)> {
+    crate::perf_flags::profile_flags().into_iter().map(|(key, _)| {
+        let value = std::env::var(key).ok();
+        (key, Flag::Bool(value.map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))))
+    }).chain(EXTRA_FLAGS.into_iter().map(|key| {
+        (key, requested_extra_flag(key, std::env::var(key).ok().as_deref()))
+    }))
+}
+
+fn effective_flags() -> Vec<(&'static str, Flag)> {
+    let (send, parts, weight) = crate::host::sendprep::profile_settings();
+    let values = [
+        Flag::Bool(observed_recording_priority()),
+        Flag::Bool(crate::resource::profile_texture_at_cache()),
+        Flag::Mode(crate::rt::profile_fast_trace()),
+        Flag::Number(crate::texheap::profile_block_mb()),
+        Flag::Mode(send),
+        Flag::Number(parts),
+        Flag::Number(weight),
+    ];
+    crate::perf_flags::profile_flags().into_iter().map(|(key, state)| (key, Flag::Bool(state)))
+        .chain(EXTRA_FLAGS.into_iter().zip(values)).collect()
+}
+
+fn flags_json(flags: impl IntoIterator<Item = (&'static str, Flag)>) -> String {
+    let entries: Vec<_> = flags.into_iter().map(|(key, flag)| {
+        let value = match flag {
+            Flag::Bool(state) => bool_or_null(state).to_owned(),
+            Flag::Number(value) => optional(value, "null"),
+            Flag::Mode(mode) => string_or_null(mode),
+        };
+        format!("{}:{}", json(key), value)
+    }).collect();
     format!("{{{}}}", entries.join(","))
 }
 
@@ -625,6 +695,42 @@ mod tests {
         assert_eq!(FrameStats::new(vec![]).low(0.01), None);
     }
 
+    #[test]
+    fn low_fps_averages_ceil_count_of_slowest_intervals() {
+        for (count, one_percent_ms, tenth_percent_ms) in [
+            (101, 150.0, 90.0),
+            (1000, 280.0, 90.0),
+            (1001, 290.0, 150.0),
+            (2001, 390.0, 200.0),
+        ] {
+            let mut samples = vec![10.0; count - 4];
+            samples.extend([90.0, 60.0, 50.0, 20.0]);
+            let stats = FrameStats::new(samples);
+            let one = (count as f64 / 100.0).ceil();
+            let tenth = (count as f64 / 1000.0).ceil();
+            assert_eq!(stats.low(0.01), Some(1000.0 * one / one_percent_ms), "{count} intervals");
+            assert_eq!(stats.low(0.001), Some(1000.0 * tenth / tenth_percent_ms), "{count} intervals");
+        }
+    }
+
+    #[test]
+    fn performance_flags_keep_boolean_enum_and_numeric_semantics() {
+        let flags = [
+            ("LARP_RECORD_PRIORITY", Some("false")),
+            ("LARP_TEXTURE_AT_CACHE", Some(" TRUE ")),
+            ("LARP_RT_FAST_TRACE", Some("blas")),
+            ("LARP_TEX_BLOCK_MB", Some("257")),
+            ("LARP_SEND_AS_PREPARED", Some("REPORT")),
+            ("LARP_SEND_AS_PREPARED_PARTS", Some("5")),
+            ("LARP_SEND_AS_PREPARED_MIN_WEIGHT", Some("1024")),
+        ];
+        let output = flags_json(flags.map(|(key, raw)| (key, requested_extra_flag(key, raw))));
+        assert_eq!(output, concat!("{\"LARP_RECORD_PRIORITY\":false,",
+            "\"LARP_TEXTURE_AT_CACHE\":true,\"LARP_RT_FAST_TRACE\":\"all\",",
+            "\"LARP_TEX_BLOCK_MB\":null,\"LARP_SEND_AS_PREPARED\":\"report\",",
+            "\"LARP_SEND_AS_PREPARED_PARTS\":5,\"LARP_SEND_AS_PREPARED_MIN_WEIGHT\":1024}"));
+    }
+
     fn span(start: u64, end: u64, id: u64) -> GpuSpan {
         GpuSpan { start, end, label: Label { pipeline: Some(id), ..Label::own("compute pipeline") } }
     }
@@ -678,7 +784,7 @@ mod tests {
         let options = Options {
             mode: Mode::Advanced, duration: Duration::from_secs(30), warmup: Duration::ZERO, every: 4, seed: 42,
         };
-        let build = Metadata { upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x" };
+        let build = Metadata { recording_priority: || None, upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x" };
         Session::new(1, start).save(&root, &build, options, start, true, Counters::default()).unwrap();
         let folder = fs::read_dir(root.join("benchmarks")).unwrap().next().unwrap().unwrap().path();
         let summary = fs::read_to_string(folder.join("summary.json")).unwrap();
@@ -686,6 +792,10 @@ mod tests {
         assert!(summary.contains("\"stopped_early\": true"));
         assert!(summary.contains("\"profile_data_incomplete\": true"));
         assert!(summary.contains("\"average_rendered_fps\": null"));
+        // Windows supplies installed RAM even though no process sample was taken.
+        let installed = machine().1.expect("Windows installed memory");
+        assert!(summary.contains(&format!("\"installed_ram_bytes\": {installed},")));
+        assert!(summary.contains("\"process_working_set_sampled_peak_bytes\": null"));
         assert!(summary.contains("\"copy\": null"));
         assert!(summary.contains("\"seed\": \"42\""));
         assert!(summary.contains("\"diagnosis\": \"no_recordings_selected\""));

@@ -67,3 +67,20 @@ Build a local diagnostic ZIP with `scripts/build-release.ps1 -SkipInstaller -Inc
 ## Compare runs
 
 For OFF, STANDARD and ADVANCED overhead tests use the same game scene, route, preset, driver, resolution, graphics settings, build and power mode. Disable Frame Generation and any FPS cap unless the cap itself is the subject of the test. Use the same warmup and interval, repeat in alternating order, and retain the existing F9 or a consistent external rendered-frame measurement of OFF. Compare rendered FPS, frame times, memory and visual output. Report confidence and missing data. The STANDARD overhead target is 1–2%, pending measurement on representative hardware.
+
+### Performance flags and recording lock checks
+
+The flag fields retain their types. Requested values come from the environment; an unset or invalid numeric override is `null`. Effective values are observed only once the corresponding runtime policy has initialized.
+
+| Flag | Report semantics |
+| --- | --- |
+| `LARP_RECORD_PRIORITY`, `LARP_TEXTURE_AT_CACHE` | Opt-in booleans. The recording-priority value describes the enabled policy, not whether any individual OS priority change succeeded. |
+| `LARP_RT_FAST_TRACE` | `off`, `top` (TLAS only), or `all` (includes eligible BLAS without update). |
+| `LARP_TEX_BLOCK_MB` | Allocator block size in MiB. Requested override must be 8–256. |
+| `LARP_SEND_AS_PREPARED` | `off`, `report`, or `live`. Report mode measures a plan without changing when groups are sent. |
+| `LARP_SEND_AS_PREPARED_PARTS` | Requested number of groups; the effective limit is clamped to 2–3 and can default by CPU thread count. |
+| `LARP_SEND_AS_PREPARED_MIN_WEIGHT` | Minimum split weight, in recorded steps and 64 KiB units; the default depends on CPU thread count. |
+
+The Windows CI lock probe runs the actual ADVANCED recording-selection path with one and four producers. It reports elapsed nanoseconds per synthetic list alongside a control loop, with no timing threshold. It covers the active-session lookup, reference count, session accounting lock and sampler. Selection runs at the first mark of each eligible recording. Later draw/dispatch marks reuse that selection and the existing per-list lock. The separate heap pool is used for sampled recordings and recycling. The probe does not exercise D3D12 query overhead or measure game FPS.
+
+For the hardware pass, use the same scene and seed for successive captures and confirm that F9 and report files agree. Exercise a short session stopped manually, back-to-back captures, and a busy scene with rapid pipeline changes. Compare the documented OFF, STANDARD and ADVANCED runs with Frame Generation off and inspect lost samples and coverage alongside timings.

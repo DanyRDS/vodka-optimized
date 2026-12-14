@@ -3046,24 +3046,30 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
 /// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
 /// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastTraceMode { Off, TlasOnly, All }
+
+static FAST_TRACE_MODE: OnceLock<FastTraceMode> = OnceLock::new();
+
+pub(crate) fn profile_fast_trace() -> Option<&'static str> {
+    FAST_TRACE_MODE.get().map(|mode| match mode {
+        FastTraceMode::Off => "off",
+        FastTraceMode::TlasOnly => "top",
+        FastTraceMode::All => "all",
+    })
+}
+
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
-    }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
+    let mode = *FAST_TRACE_MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => FastTraceMode::Off,
+        Some("all" | "blas") => FastTraceMode::All,
+        _ => FastTraceMode::TlasOnly,
     });
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & allow_update == 0,
+        FastTraceMode::Off => false,
+        FastTraceMode::TlasOnly => top,
+        FastTraceMode::All => top || flags & allow_update == 0,
     };
     if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;

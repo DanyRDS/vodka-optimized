@@ -137,6 +137,10 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+pub(crate) fn profile_block_mb() -> Option<u64> {
+    ALLOCATOR.get()?.as_ref().map(|allocator| allocator.block >> 20)
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     if let Some(a) = ALLOCATOR.get() {
         return a.as_ref();

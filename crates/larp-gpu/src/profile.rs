@@ -31,6 +31,7 @@ impl Mode {
 }
 
 pub struct Metadata {
+    pub recording_priority: fn() -> Option<bool>,
     pub upstream: &'static str,
     pub build: &'static str,
     pub commit: Option<&'static str>,
@@ -39,6 +40,7 @@ pub struct Metadata {
 }
 
 struct Runtime {
+    recording_priority: fn() -> Option<bool>,
     mode: Mode,
     sender: SyncSender<Event>,
     key: i32,
@@ -82,13 +84,14 @@ pub fn configure(mode: Mode, profile: PathBuf, metadata: Metadata) {
     };
     let key = 0x70 + number("LARP_PROFILE_KEY", 11, 1, 12) as i32 - 1;
     let (sender, receiver) = mpsc::sync_channel(MAILBOX);
+    let recording_priority = metadata.recording_priority;
     let worker = std::thread::Builder::new().name("vodka-profile-export".into())
         .spawn(move || worker(receiver, profile, metadata, options));
     if let Err(error) = worker {
         tracing::warn!("performance profiler could not start: {error}");
         return;
     }
-    let _ = RUNTIME.set(Runtime { mode, sender, key, down: AtomicBool::new(false) });
+    let _ = RUNTIME.set(Runtime { mode, sender, key, recording_priority, down: AtomicBool::new(false) });
 }
 
 #[inline]
@@ -137,12 +140,14 @@ pub(crate) fn frame(now: Instant, foreground: impl FnOnce() -> bool) {
 }
 
 pub(crate) fn generated(count: u64) {
+    if !recording() { return; }
     if let Some(capture) = current_at(Instant::now()) {
         let _ = capture.update(|c| *c.generated.get_or_insert(0) += count);
     }
 }
 
 pub(crate) fn present_interval(interval: u32) {
+    if !recording() { return; }
     if let Some(capture) = current_at(Instant::now()) {
         let _ = capture.update(|c| c.present_interval = Some(interval));
     }
@@ -180,6 +185,10 @@ pub(crate) fn select_list() -> Option<Selection> {
     if !advanced() {
         return None;
     }
+    select_recording()
+}
+
+fn select_recording() -> Option<Selection> {
     let capture = current_at(Instant::now())?;
     let selected = capture.update(|c| {
         let selected = sample(capture.seed, c.seen, capture.every);
@@ -327,6 +336,10 @@ pub(crate) fn window(mut values: Window) {
     }
 }
 
+fn observed_recording_priority() -> Option<bool> {
+    (RUNTIME.get()?.recording_priority)()
+}
+
 fn sample_memory(present_interval: Option<u32>) -> Memory {
     let sampled_at = Instant::now();
     let [local, shared] = crate::host::host().map_or([None, None], |host| host.profile_video_memory());
@@ -464,7 +477,7 @@ fn worker(receiver: Receiver<Event>, root: PathBuf, metadata: Metadata, options:
 #[test]
 fn off_does_not_initialize_a_recorder() {
     configure(Mode::Off, PathBuf::new(), Metadata {
-        upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x",
+        recording_priority: || None, upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x",
     });
     assert!(RUNTIME.get().is_none());
     assert!(!advanced());
@@ -517,4 +530,52 @@ fn query_slot_can_be_released_and_acquired_after_saturation() {
     drop(another_category);
     drop(full);
     assert_eq!(HEAPS.load(Relaxed), 0);
+}
+
+#[test]
+#[ignore = "synthetic measurement, run alone so it owns the active profile"]
+fn synthetic_recording_selection_overhead() {
+    use std::hint::black_box;
+    use std::sync::Barrier;
+
+    fn elapsed(workers: usize, collect: bool) -> Duration {
+        const ATTEMPTS: usize = 100_000;
+        let gate = Barrier::new(workers + 1);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
+                gate.wait();
+                for sequence in 0..ATTEMPTS {
+                    if collect {
+                        let item = black_box(select_recording()).expect("active profiler");
+                        black_box(item.selected);
+                    } else {
+                        black_box(sequence);
+                    }
+                }
+            })).collect();
+            let start = Instant::now();
+            gate.wait();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            start.elapsed()
+        })
+    }
+
+    let options = Options {
+        mode: Mode::Advanced, duration: Duration::ZERO, warmup: Duration::ZERO, every: 4, seed: 42,
+    };
+    for workers in [1, 4] {
+        let capture = Arc::new(Capture::new(1, Instant::now(), options));
+        assert!(ACTIVE.lock().unwrap().replace(capture.clone()).is_none());
+        RECORDING.store(true, Release);
+        let control = elapsed(workers, false);
+        let measured = elapsed(workers, true);
+        RECORDING.store(false, Release);
+        assert!(ACTIVE.lock().unwrap().take().is_some());
+        assert_eq!(capture.seal().seen, (workers * 100_000) as u64);
+        let ns = |elapsed: Duration| elapsed.as_secs_f64() * 1e9 / (workers * 100_000) as f64;
+        println!("recording selection ({workers} workers): control {:.1} ns/list, ADVANCED {:.1} ns/list",
+            ns(control), ns(measured));
+    }
 }
