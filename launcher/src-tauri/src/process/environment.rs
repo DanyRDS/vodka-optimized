@@ -369,7 +369,7 @@ pub(super) fn build(
             .env("LARP_DLSS_INT8_DIR", dir);
     }
     child
-        .env("LARP_RT", "hardware")
+        .env("LARP_RT", &launch.rt)
         .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.

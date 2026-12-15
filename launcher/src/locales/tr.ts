@@ -1361,5 +1361,8 @@ export default {
   "You're up to date": "En son sürümü kullanıyorsunuz",
   "Your settings, saves and shader cache are kept.": "Ayarlarınız, oyun kayıtlarınız ve shader önbelleği korunur.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× kare oluşturma",
-  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}"
+  "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}",
+  "Ray Tracing (Advanced)": "Işın izleme (gelişmiş)",
+  "Hardware ray tracing": "Donanımsal ışın izleme",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "Kapalı modu yalnızca tanılama içindir; aydınlatma veya yansımalar bozulabilir. Uygulamak için oyunu yeniden başlatın.",
 } satisfies Record<string, string>

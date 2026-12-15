@@ -1361,5 +1361,8 @@ export default {
   "You're up to date": "Masz najnowszą wersję",
   "Your settings, saves and shader cache are kept.": "Ustawienia, zapisy gry i pamięć podręczna shaderów zostaną zachowane.",
   "{0} {1} + {0} FG 2×": "{0} {1} + generowanie klatek {0} 2×",
-  "{0} · {1} video memory": "{0} · pamięć wideo: {1}"
+  "{0} · {1} video memory": "{0} · pamięć wideo: {1}",
+  "Ray Tracing (Advanced)": "Śledzenie promieni (zaawansowane)",
+  "Hardware ray tracing": "Sprzętowe śledzenie promieni",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "Wyłączenie służy tylko diagnostyce i może zaburzać oświetlenie lub odbicia. Uruchom grę ponownie, aby zastosować zmianę.",
 } satisfies Record<string, string>
