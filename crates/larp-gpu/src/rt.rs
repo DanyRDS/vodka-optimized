@@ -1738,7 +1738,8 @@ impl Recordings {
     }
 
     fn attach(self, list: &HostList) {
-        list.defer_host(move || self.submit());
+        let note = owner_note("recordings", list.id(), None, self.writes.iter().map(|(_, g)| g).chain(self.prior.iter()));
+        list.defer_host(move || { let _ = &note; self.submit(); });
     }
 
     fn submit(&self) {
@@ -1771,11 +1772,13 @@ impl Recordings {
         // STARTED includes this submission. Retiring here covers readers
         // submitted after recording and before this writer actually ran.
         if !old.is_empty() || !shown.is_empty() {
-            crate::host::retire((old, shown));
+            let note = owner_note("retired_submission", 0, Some(crate::host::started()), old.iter().chain(shown.iter().filter_map(|s| s.generation.as_ref())));
+            crate::host::retire((old, shown, note));
         }
         if !remakes.is_empty() {
             H[H_RETIRED].fetch_add(remakes.len() as u64, Ordering::Relaxed);
-            crate::host::retire(remakes);
+            let note = owner_note("retired_remake", 0, Some(crate::host::started()), remakes.iter().map(|r| &r.generation));
+            crate::host::retire((remakes, note));
         }
     }
 }
@@ -1963,7 +1966,25 @@ impl<T> LiveCache<T> {
     /// Keeps `live`, made at `at` (scoped to `scope`, if any). What it lets go
     /// of is returned, to be dropped with no lock held.
     fn put(&mut self, at: u64, scope: Option<u64>, live: Arc<T>) -> Vec<Arc<T>> {
+        if live_cache_single() {
+            return self.put_single(at, scope, live);
+        }
         self.put_with_policy(at, scope, live, live_cache_cleanup())
+    }
+
+    // Match the old single-snapshot retention policy, preserving epoch validation.
+    fn put_single(&mut self, at: u64, scope: Option<u64>, live: Arc<T>) -> Vec<Arc<T>> {
+        if at < self.at { return vec![live]; }
+        self.at = at;
+        let mut old = Vec::new();
+        old.extend(self.shared.take());
+        old.extend(self.scoped.iter_mut().filter_map(|e| e.take().map(|(_, l)| l)));
+        self.next = 0;
+        match scope {
+            None => self.shared = Some(live),
+            Some(list) => self.scoped[0] = Some((list, live)),
+        }
+        old
     }
 
     fn put_with_policy(&mut self, at: u64, scope: Option<u64>, live: Arc<T>, cleanup: bool) -> Vec<Arc<T>> {
@@ -2007,6 +2028,16 @@ impl<T> LiveCache<T> {
         }
         old
     }
+}
+
+fn live_cache_single() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_LIVE_CACHE_SINGLE").as_deref() == Ok("1"))
+}
+
+fn slab_best_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_SLAB_BEST_FIT").as_deref() == Ok("1"))
 }
 
 fn live_cache_cleanup() -> bool {
@@ -2149,11 +2180,61 @@ unsafe impl Send for Holds {}
 // SAFETY: as above.
 unsafe impl Sync for Holds {}
 
+type LeaseKeys = BTreeMap<(u64, u64), u64>;
+
+fn generation_keys(g: &Generation, keys: &mut LeaseKeys, seen_holds: &mut BTreeSet<usize>) {
+    if let Some(l) = &g.lease { keys.insert((l.slab, l.at), l.len); }
+    if let Some(h) = &g.holds {
+        if seen_holds.insert(Arc::as_ptr(h) as usize) {
+            for l in &h.leases { keys.insert((l.slab, l.at), l.len); }
+        }
+    }
+}
+
+fn owner_tracking() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| profile_memory_enabled() && std::env::var("LARP_RT_OWNER_TRACKING").as_deref() == Ok("1"))
+}
+
+struct OwnerRecord {
+    kind: &'static str,
+    list: u64,
+    born: std::time::Instant,
+    fence: Option<u64>,
+    keys: LeaseKeys,
+}
+static OWNER_NEXT: AtomicU64 = AtomicU64::new(1);
+static OWNERS: Mutex<BTreeMap<u64, OwnerRecord>> = Mutex::new(BTreeMap::new());
+
+struct OwnerNote(u64);
+impl Drop for OwnerNote {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            OWNERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+}
+
+fn owner_note<'a>(kind: &'static str, list: u64, fence: Option<u64>, generations: impl Iterator<Item = &'a Arc<Generation>>) -> OwnerNote {
+    if !owner_tracking() { return OwnerNote(0); }
+    let mut keys = LeaseKeys::new();
+    let mut seen = BTreeSet::new();
+    for g in generations { generation_keys(g, &mut keys, &mut seen); }
+    if keys.is_empty() { return OwnerNote(0); }
+    let id = OWNER_NEXT.fetch_add(1, Ordering::Relaxed);
+    OWNERS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, OwnerRecord {
+        kind, list, born: std::time::Instant::now(), fence, keys,
+    });
+    OwnerNote(id)
+}
+
 /// Hold one complete generation per recording, including the instance array,
 /// position ranges, leases and spans. Never deduplicate by a reusable GPU VA.
 fn keep_generation(list: &HostList, g: Arc<Generation>) {
     if list.first(Arc::as_ptr(&g) as usize) {
-        list.hold(Box::new(g));
+        let note = owner_note("list_binding", list.id(), None, std::iter::once(&g));
+        // Preserve the same generation owner and its lifetime. Metadata contains no GPU references.
+        list.hold(Box::new((g, note)));
     }
 }
 
@@ -2236,7 +2317,8 @@ fn ended(_at: u64, gone: Option<Displaced>) {
         with(&TOPS, |m| m.remove(&_at));
     }
     if let Some(old) = gone {
-        crate::host::retire(old);
+        let note = owner_note("retired_displaced", 0, Some(crate::host::started()), old.versions.readers().chain(old._shown.iter().filter_map(|s| s.generation.as_ref())));
+        crate::host::retire((old, note));
     }
 }
 
@@ -2469,6 +2551,17 @@ impl Lease {
         let mut s = slabs();
         let found = if len > SLAB_OWN {
             None
+        } else if slab_best_fit() {
+            // Smallest adequate free range across existing slabs; tie by oldest slab and offset.
+            let choice = s.by_id.iter().flat_map(|(&id, b)| b.free.0.iter().filter_map(move |(&at, &free)| {
+                (free >= len).then_some((free, id, at))
+            })).min();
+            choice.and_then(|(free, id, at)| {
+                let b = s.by_id.get_mut(&id)?;
+                b.free.0.remove(&at);
+                if free > len { b.free.0.insert(at + len, free - len); }
+                Some((id, at))
+            })
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
@@ -2542,6 +2635,47 @@ pub(crate) fn profile_memory_enabled() -> bool {
 pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
     let mut out = Vec::with_capacity(96);
     out.push(("live_cache_cleanup_enabled", u64::from(live_cache_cleanup()), "bool"));
+    out.extend([("live_cache_single_enabled", u64::from(live_cache_single()), "bool"),
+        ("slab_best_fit_enabled", u64::from(slab_best_fit()), "bool"),
+        ("owner_tracking_enabled", u64::from(owner_tracking()), "bool")]);
+    if let Ok(slots) = HEAP_SLOTS.try_lock() {
+        let mut keys = LeaseKeys::new();
+        let mut seen = BTreeSet::new();
+        let mut generations = BTreeSet::new();
+        if let Some(slots) = slots.as_ref() {
+            for g in slots.built.values().chain(slots.by_handle.values().filter_map(|(_, s)| s.as_ref())).filter_map(|s| s.generation.as_ref()) {
+                if generations.insert(g.build) { generation_keys(g, &mut keys, &mut seen); }
+            }
+        }
+        out.extend([("descriptor_generation_count", generations.len() as u64, "count"),
+            ("descriptor_unique_lease_bytes", keys.values().copied().sum(), "bytes")]);
+    }
+    if owner_tracking() {
+        if let Ok(owners) = OWNERS.try_lock() {
+            let now = std::time::Instant::now();
+            let finished = crate::host::finished();
+            for (kind, count_key, bytes_key, age_key) in [
+                ("recordings", "recordings_owner_count", "recordings_lease_bytes", "recordings_oldest_ms"),
+                ("list_binding", "list_binding_owner_count", "list_binding_lease_bytes", "list_binding_oldest_ms"),
+                ("retired_submission", "retired_submission_count", "retired_submission_lease_bytes", "retired_submission_oldest_ms"),
+                ("retired_remake", "retired_remake_count", "retired_remake_lease_bytes", "retired_remake_oldest_ms"),
+                ("retired_displaced", "retired_displaced_count", "retired_displaced_lease_bytes", "retired_displaced_oldest_ms"),
+            ] {
+                let mut keys = LeaseKeys::new();
+                let mut count = 0u64;
+                let mut age = 0u64;
+                for o in owners.values().filter(|o| o.kind == kind) {
+                    count += 1;
+                    age = age.max(now.saturating_duration_since(o.born).as_millis().min(u64::MAX as u128) as u64);
+                    keys.extend(o.keys.iter().map(|(k, v)| (*k, *v)));
+                }
+                out.extend([(count_key, count, "count"), (bytes_key, keys.values().copied().sum(), "bytes"), (age_key, age, "ms")]);
+            }
+            let lists: BTreeSet<_> = owners.values().filter(|o| o.list != 0).map(|o| o.list).collect();
+            let waiting = owners.values().filter(|o| o.fence.is_some_and(|f| f > finished)).count();
+            out.extend([("tracked_owner_lists", lists.len() as u64, "count"), ("tracked_owner_fence_wait_count", waiting as u64, "count")]);
+        }
+    }
     if let Ok(map) = MAP.try_read() {
         let (mut blas, mut tlas, mut blas_bytes, mut tlas_bytes, mut pending) = (0u64, 0u64, 0u64, 0u64, 0u64);
         // Deduplicate by live slab/range identity; no Arc clones or ownership changes.
@@ -8174,6 +8308,23 @@ mod cpu_overhaul_tests {
         assert_eq!(c.get(5, 1).as_deref(), Some(&30));
         assert_eq!(c.put_with_policy(5, Some(3), Arc::new(40), true).len(), 1);
         assert_eq!(c.get(5, 3).as_deref(), Some(&30));
+    }
+
+    #[test]
+    fn live_cache_single_keeps_only_latest_snapshot() {
+        let mut c = LiveCache::<u32>::new();
+        let recording = Arc::new(10);
+        c.put_single(5, Some(1), recording.clone());
+        let retired = c.put_single(5, Some(2), Arc::new(20));
+        assert_eq!(retired.len(), 1);
+        drop(retired);
+        assert_eq!(Arc::strong_count(&recording), 1);
+        assert!(c.get(5, 1).is_none());
+        assert_eq!(c.get(5, 2).as_deref(), Some(&20));
+        c.put_single(6, None, Arc::new(30));
+        assert_eq!(c.get(6, 1).as_deref(), Some(&30));
+        assert_eq!(c.put_single(5, None, Arc::new(40)).len(), 1);
+        assert_eq!(c.get(6, 1).as_deref(), Some(&30));
     }
 
     #[test]
