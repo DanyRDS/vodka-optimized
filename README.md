@@ -1,6 +1,6 @@
 # VODKA Optimized
 
-VODKA Optimized is a performance-focused fork of VODKA 0.7.3. See [upgrading from 0.7.1](docs/updating-to-0.7.3.md).
+VODKA Optimized is a performance-focused fork of VODKA 0.7.5. See [upgrading to 0.7.5](docs/updating-to-0.7.5.md).
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
@@ -41,7 +41,7 @@ Keep `vodka-launcher.exe` beside `vodka.exe`. Start on **Play**, choose your gam
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
-Install or roll back Optimized builds by downloading and verifying the corresponding Actions artifact. In-app updates and previous-version downloads are disabled in Optimized builds.
+Use Check updates to install verified Optimized releases from this fork. For experimental builds or manual rollback, download and verify the corresponding Actions artifact. Upstream VODKA packages are not accepted by the Optimized updater.
 
 ### First-person camera
 
@@ -67,6 +67,10 @@ $env:LARP_FRAME_RATE = '60'
 ```
 
 Run `.\vodka.exe config` to see the active data and cache paths. Windows defaults are under `%LOCALAPPDATA%\app.danyrds.vodka.optimized`. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` for explicit overrides. See [Optimized development and migration](docs/optimized-development.md) for installation, imports and rollback.
+
+### DLSS 5 Neural Rendering
+
+Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
 
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
@@ -216,6 +220,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
 | `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
+| `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
