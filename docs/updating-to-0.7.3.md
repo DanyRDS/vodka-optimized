@@ -1,0 +1,11 @@
+# Updating VODKA Optimized from 0.7.1 to 0.7.3
+
+1. Close the game and both launchers. Back up the Optimized profile and any custom data folder, including saves, Settings.ini and bindings.ini. For a portable profile copy the entire `vodka-optimized-state` directory. The launcher Settings page shows the configured paths.
+2. Download the portable Windows ZIP and `SHA256SUMS.txt` from the Optimized build for the same commit. Compare the ZIP hash using `Get-FileHash -Algorithm SHA256 .\name-of-archive.zip`. Extract to a new directory. Keep the complete `shader-replace` directory with its matching bytecode and sidecars, including NVIDIA overrides.
+3. Start the new launcher, verify version 0.7.3 and the Build ID in Settings, then choose the existing game installation. Keep the default Optimized data paths, or explicitly select your backed-up Optimized paths. If using portable mode, use the same Optimized marker and copy the backed-up state to the new directory. Use the Saves page and Settings import controls to copy from a separate installation.
+4. Use a fresh cache on the first 0.7.3 run. VSH5 carries new binding and pipeline layout information. Do not import an older pipeline or shader cache as compatible. A cold compile can take longer. Retain the old cache separately for rollback.
+5. To roll back, close 0.7.3, reopen the complete 0.7.1 package and restore the Optimized profile backup if needed. Keep copies of any new saves before restoring it.
+
+The profiler still defaults to OFF. For A/B tests, use the same settings and save, warm both caches, record equivalent routes and keep Frame Generation off for rendered FPS comparisons. Verify 4× Frame Generation separately on compatible hardware. Check direct/compute timestamp coverage and pipeline hotspot identity on a 0.7.3 capture.
+
+The Windows packager compares the archived shader files and sidecars to the build outputs with SHA-256. The cache compatibility check also pins the cache formats, key inputs, replacement sources and exact shader inventory. To compare against the historical v0.7.2 binary digests, set `VODKA_VERIFY_V072_SHADER_HASHES=1` and supply binaries built with the historical release DXC. Toolchain differences can change DXIL digests.

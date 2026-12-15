@@ -5,11 +5,12 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 const MAX_FRAMES: usize = 360_000;
 const MAX_WINDOWS: usize = 320;
-const MAX_LABELS: usize = 4096;
-const MAX_INTERVALS: usize = 131_072;
+const MAX_LABELS: usize = 16_384;
+// Limit disjoint ranges, not raw samples. Adjacent/overlapping ranges merge.
+const MAX_INTERVALS: usize = 262_144;
 const LONG_MS: f64 = 50.0;
 
 #[derive(Default)]
@@ -30,7 +31,11 @@ impl Aggregate {
 #[derive(Default)]
 struct Queue {
     hz: Option<u64>,
-    intervals: Vec<(u64, u64)>,
+    intervals: BTreeMap<u64, u64>,
+    union_truncated: bool,
+    label_overflow: u64,
+    signature_overflow: u64,
+    signatures: BTreeMap<Label, Aggregate>,
     categories: BTreeMap<&'static str, Aggregate>,
     labels: BTreeMap<Label, Aggregate>,
     duration: Aggregate,
@@ -45,31 +50,47 @@ impl Queue {
         }
         self.hz = Some(hz);
         let ms = (span.end - span.start) as f64 * 1000.0 / hz as f64;
-        let keep_interval = self.intervals.len() < MAX_INTERVALS;
-        if keep_interval {
-            self.intervals.push((span.start, span.end));
-        }
+        self.add_interval(span.start, span.end);
         self.duration.push(ms);
         self.categories.entry(span.label.category).or_default().push(ms);
-        if span.label.pipeline.is_none() {
-            return keep_interval;
+        if span.label.pipeline.is_some() {
+            let mut signature = span.label.clone();
+            signature.pipeline = None;
+            if self.signatures.len() < MAX_LABELS || self.signatures.contains_key(&signature) {
+                self.signatures.entry(signature).or_default().push(ms);
+            } else { self.signature_overflow += 1; }
+            if self.labels.len() < MAX_LABELS || self.labels.contains_key(&span.label) {
+                self.labels.entry(span.label).or_default().push(ms);
+            } else { self.label_overflow += 1; }
         }
-        if self.labels.len() >= MAX_LABELS && !self.labels.contains_key(&span.label) {
-            return false;
+        true
+    }
+
+    fn add_interval(&mut self, mut start: u64, mut end: u64) {
+        if self.union_truncated || start == end { return; }
+        if let Some((&a, &b)) = self.intervals.range(..=start).next_back() {
+            if b >= start {
+                self.intervals.remove(&a);
+                start = a;
+                end = end.max(b);
+            }
         }
-        self.labels.entry(span.label).or_default().push(ms);
-        keep_interval
+        while let Some((&a, &b)) = self.intervals.range(start..=end).next() {
+            self.intervals.remove(&a);
+            end = end.max(b);
+        }
+        if self.intervals.len() >= MAX_INTERVALS {
+            self.union_truncated = true;
+            self.intervals.clear();
+            return;
+        }
+        self.intervals.insert(start, end);
     }
 
     fn union_ms(&mut self) -> Option<f64> {
         let hz = self.hz?;
-        self.intervals.sort_unstable();
-        let mut ticks = 0u64;
-        let mut covered = 0;
-        for &(start, end) in &self.intervals {
-            ticks = ticks.saturating_add(end.saturating_sub(start.max(covered)));
-            covered = covered.max(end);
-        }
+        if self.union_truncated { return None; }
+        let ticks = self.intervals.iter().fold(0u64, |total, (&a, &b)| total.saturating_add(b - a));
         Some(ticks as f64 * 1000.0 / hz as f64)
     }
 
@@ -160,6 +181,8 @@ impl Session {
 
         let mut passes = output("gpu-passes.csv")?;
         let mut hotspots = output("shader-hotspots.csv")?;
+        let mut signatures = output("shader-signatures.csv")?;
+        writeln!(signatures, "queue,rank,category,scope,shader_stage_hash_origin,rt_binding_evidence,samples,total_ms,mean_sample_ms,max_sample_ms")?;
         writeln!(passes, "queue,category,samples,total_ms,mean_sample_ms,max_sample_ms")?;
         writeln!(hotspots, "queue,ranking,rank,top20,operation,pipeline_id,shader_stage_hash_origin,rt_binding_evidence,calls,samples,total_ms,mean_sample_ms,max_sample_ms,share_of_measured_queue_percent,dispatch_groups,shader_stage_ms")?;
         let queues = ["direct", "compute"];
@@ -182,9 +205,17 @@ impl Session {
             };
             write_rank(&mut hotspots, "all", queue.rank(false))?;
             write_rank(&mut hotspots, "rt-binding", queue.rank(true))?;
+            let mut ranked: Vec<_> = queue.signatures.iter().collect();
+            ranked.sort_by(|(a, x), (b, y)| y.ms.total_cmp(&x.ms).then(a.cmp(b)));
+            for (index, (label, stats)) in ranked.into_iter().take(100).enumerate() {
+                writeln!(signatures, "{name},{},{},{},{},{},{},{:.6},{:.6},{:.6}", index + 1,
+                    csv(label.category), csv(label.scope.unwrap_or("")), csv(label.shaders.as_deref().unwrap_or("")),
+                    label.rt_evidence, stats.count, stats.ms, stats.ms / stats.count as f64, stats.max)?;
+            }
         }
         passes.flush()?;
         hotspots.flush()?;
+        signatures.flush()?;
 
         let mut cpu = output("cpu-timing.csv")?;
         let mut memory = output("memory.csv")?;
@@ -216,6 +247,22 @@ impl Session {
         }
         cpu.flush()?;
         memory.flush()?;
+        let mut threads = output("cpu-threads.csv")?;
+        writeln!(threads, "elapsed_seconds,interval_seconds,thread_id,cpu_ms,percent_of_one_logical_cpu")?;
+        for pair in self.windows.windows(2) {
+            let (a, b) = (&pair[0].1, &pair[1].1);
+            let (Some(before), Some(after)) = (&a.threads, &b.threads) else { continue; };
+            let elapsed = (b.sampled_at - a.sampled_at).as_secs_f64();
+            if elapsed <= 0.0 { continue; }
+            let index: BTreeMap<_, _> = before.iter().map(|t| ((t.id, t.created), t.ticks)).collect();
+            for t in after {
+                if let Some(&old) = index.get(&(t.id, t.created)) && let Some(delta) = t.ticks.checked_sub(old) {
+                    let ms = delta as f64 / 10_000.0;
+                    writeln!(threads, "{:.6},{elapsed:.6},{},{ms:.6},{:.6}", (b.sampled_at - self.start).as_secs_f64(), t.id, ms / (elapsed * 10.0))?;
+                }
+            }
+        }
+        threads.flush()?;
 
         let stats = FrameStats::new(self.frames.iter().map(|&(_, _, ms)| ms).collect());
         let vram = self.windows.iter().filter_map(|(_, m)| m.usage).max();
@@ -245,7 +292,7 @@ impl Session {
         };
         writeln!(header, "  \"gpu_driver_version\": {}, \"gpu_driver_version_source\": {},",
             string_or_null(driver.as_deref()), string_or_null(driver.as_ref().map(|_| "dxgi_umd")))?;
-        writeln!(header, "  \"requested_settings\": {{\"frame_generation\": {}, \"vsync\": {}, \"fps_cap\": {}, \"upscaler\": {}, \"upscaler_scale\": {}, \"dlss_preset\": {}, \"ray_reconstruction\": {}, \"rr_preset\": {}, \"rt\": {}, \"performance_flags\": {}}},",
+        writeln!(header, "  \"requested_settings\": {{\"frame_generation\": {}, \"vsync\": {}, \"fps_cap\": {}, \"upscaler\": {}, \"upscaler_scale\": {}, \"dlss_preset\": {}, \"ray_reconstruction\": {}, \"rr_preset\": {}, \"rt\": {}, \"dlss_int8\": {}, \"dlss_int8_frame_generation\": {}, \"performance_flags\": {}}},",
             requested("LARP_FRAME_GENERATION", &["off", "auto", "2x", "3x", "4x"]),
             requested("LARP_VSYNC", &["0", "1", "on", "off", "true", "false"]), rate_requested(),
             requested("LARP_UPSCALER", &["auto", "native", "dlss", "fsr", "xess", "off"]),
@@ -254,6 +301,8 @@ impl Session {
             requested("LARP_RR", &["0", "1", "on", "off", "true", "false"]),
             preset_requested("LARP_RR_PRESET"),
             requested("LARP_RT", &["hardware", "off"]),
+            dlss_int8_requested(),
+            requested("LARP_DLSS_INT8_FG", &["0", "1"]),
             flags_json(requested_flags()))?;
         let first = self.windows.first().map(|(_, m)| &m.effective);
         let last = self.windows.last().map(|(_, m)| &m.effective);
@@ -275,7 +324,12 @@ impl Session {
             self.discarded_frames, counts.lost, self.unavailable_gpu)?;
         writeln!(header, "  \"profile_data_incomplete\": {}, \"sampled_gpu_covers_all_work\": false,",
             counts.lost > 0 || counts.failed > 0 || counts.full > 0 || self.unavailable_gpu > 0 ||
+            self.queues.iter().any(|q| q.union_truncated || q.label_overflow > 0 || q.signature_overflow > 0) ||
             self.discarded_frames > 0 || stats.count == 0 || (options.mode == Mode::Advanced && (counts.sampled == 0 || counts.sampled != counts.landed || self.queues.iter().all(|q| q.duration.count == 0))))?;
+        writeln!(header, "  \"gpu_discarded_selected_recordings\": {{\"reset_or_dropped\": {}, \"folded\": {}, \"empty\": {}, \"synchronous_layer\": {}}},",
+            counts.discards[0], counts.discards[1], counts.discards[2], counts.discards[3])?;
+        let queue_mode = crate::host::host().map(|_| if crate::queues::one() { "single-direct" } else if crate::queues::async_compute() { "direct-and-compute" } else { "two-direct" });
+        writeln!(header, "  \"host_queue_mode\": {}, \"cpu_thread_snapshots\": {},", string_or_null(queue_mode), self.windows.iter().filter(|(_, m)| m.threads.is_some()).count())?;
         let every = (options.mode == Mode::Advanced).then_some(options.every);
         let coverage = (counts.seen != 0).then(|| counts.landed as f64 / counts.seen as f64);
         let advanced = options.mode == Mode::Advanced;
@@ -298,6 +352,9 @@ impl Session {
                 observed.spans_completed, collected.spans_delivered, collected.duration.count)?;
         }
         writeln!(header, "    \"copy\": null}}}},")?;
+        writeln!(header, "  \"gpu_aggregation\": {{\"direct\": {{\"union_truncated\": {}, \"pipeline_overflow_samples\": {}, \"signature_overflow_samples\": {}}}, \"compute\": {{\"union_truncated\": {}, \"pipeline_overflow_samples\": {}, \"signature_overflow_samples\": {}}}}},",
+            self.queues[0].union_truncated, self.queues[0].label_overflow, self.queues[0].signature_overflow,
+            self.queues[1].union_truncated, self.queues[1].label_overflow, self.queues[1].signature_overflow)?;
         writeln!(header, "  \"gpu_queue_sample_union_ms\": {{\"direct\": {}, \"compute\": {}, \"copy\": null}},",
             float(gpu_ms[0], "null"), float(gpu_ms[1], "null"))?;
         writeln!(header, "  \"gpu_queue_timestamp_hz\": {{\"direct\": {}, \"compute\": {}, \"copy\": null}},",
@@ -311,7 +368,7 @@ impl Session {
         let mut reasons = output("bottlenecks.json")?;
         self.analyze(&mut reasons, &stats, counts.lost == 0 && self.discarded_frames == 0)?;
         reasons.flush()?;
-        drop((file, passes, hotspots, cpu, memory, header, reasons));
+        drop((file, passes, hotspots, signatures, cpu, memory, threads, header, reasons));
         // Publish the completed session by creating a marker. Directory
         // renames can be denied on Windows even in a writable profile.
         File::create_new(session.join("COMPLETE")).map(drop)
@@ -488,6 +545,11 @@ fn csv(text: &str) -> String {
 pub(super) struct Effective {
     upscaler: Option<(&'static str, f32, Option<u32>)>,
     rr: Option<bool>,
+    rr_preset: Option<u64>,
+    texture_drop: u32,
+    texture_hooked: bool,
+    population: Option<[f32; 5]>,
+    int8_proxy: Option<(&'static str, &'static str, bool)>,
     fg: Option<(&'static str, Option<u32>)>,
     rt: Option<&'static str>,
     interval_us: Option<u64>,
@@ -505,6 +567,11 @@ impl Effective {
         let rr = crate::rr::profile_taken();
         Self {
             upscaler: crate::dlss::profile_taken(), rr, fg, rt: crate::rt::profile_mode(),
+            rr_preset: rr.filter(|on| *on).map(|_| u64::from(crate::rr::preset())),
+            texture_drop: crate::cardmem::texture_drop(),
+            texture_hooked: crate::cardmem::texture_drop_status().is_empty(),
+            population: RUNTIME.get().map(|runtime| (runtime.population)()),
+            int8_proxy: crate::streamline::profile_int8(),
             interval_us: crate::frame::profile_interval_us(), sync_interval,
             flags: effective_flags(),
         }
@@ -515,14 +582,29 @@ impl Effective {
             (Some(name), Some(f64::from(scale)), preset.map(u64::from))
         });
         let (fg, multiplier) = self.fg.unzip();
-        let rr_preset = self.rr.filter(|on| *on).map(|_| u64::from(crate::rr::preset()));
+        let population = self.population.map_or_else(|| "null".into(), |[crowd, traffic, ec, et, cap]| {
+            format!("{{\"crowd_requested\":{},\"traffic_requested\":{},\"crowd_effective\":{},\"traffic_effective\":{},\"crowd_cap_effective\":{}}}",
+                float(Some(f64::from(crowd)), "null"), float(Some(f64::from(traffic)), "null"), float(Some(f64::from(ec)), "null"), float(Some(f64::from(et)), "null"), float(Some(f64::from(cap)), "null"))
+        });
         let hz = self.interval_us.filter(|&interval| interval > 0).map(|interval| 1_000_000.0 / interval as f64);
-        format!("{{\"upscaler\":{},\"render_scale\":{},\"dlss_configured_preset\":{},\"ray_reconstruction_last_evaluation\":{},\"rr_configured_preset\":{},\"frame_generation\":{},\"fg_multiplier\":{},\"rt\":{},\"fps_cap_hz\":{},\"frame_interval_us\":{},\"present_sync_interval\":{},\"performance_flags\":{}}}",
+        let int8 = self.int8_proxy.map_or_else(|| "null".to_owned(), |(sr, rr, fg)| {
+            format!("{{\"sr_mode\":{},\"rr_mode\":{},\"frame_generation_configured\":{fg}}}", json(sr), json(rr))
+        });
+        format!("{{\"upscaler\":{},\"render_scale\":{},\"dlss_configured_preset\":{},\"ray_reconstruction_last_evaluation\":{},\"rr_configured_preset\":{},\"frame_generation\":{},\"fg_multiplier\":{},\"rt\":{},\"fps_cap_hz\":{},\"frame_interval_us\":{},\"present_sync_interval\":{},\"dlss_int8_proxy\":{},\"texture_drop_levels\":{},\"texture_hooked\":{},\"population\":{},\"performance_flags\":{}}}",
             string_or_null(upscaler), float(scale, "null"), optional(preset, "null"),
-            bool_or_null(self.rr), optional(rr_preset, "null"), string_or_null(fg),
+            bool_or_null(self.rr), optional(self.rr_preset, "null"), string_or_null(fg),
             optional(multiplier.flatten().map(u64::from), "null"), string_or_null(self.rt),
             float(hz, "null"), optional(self.interval_us, "null"), optional(self.sync_interval.map(u64::from), "null"),
-            flags_json(self.flags.iter().copied()))
+            int8, self.texture_drop, self.texture_hooked, population, flags_json(self.flags.iter().copied()))
+    }
+}
+
+fn dlss_int8_requested() -> String {
+    let Some(value) = std::env::var("LARP_DLSS_INT8").ok() else { return "null".into() };
+    match crate::streamline::dlss_int8_modes(&value) {
+        Ok(None) => json("off"),
+        Ok(Some((mode, _))) => json(mode),
+        Err(()) => "null".into(),
     }
 }
 
@@ -578,10 +660,20 @@ fn requested_extra_flag(key: &str, raw: Option<&str>) -> Flag {
     }
 }
 
+fn boolean_flags() -> impl Iterator<Item = (&'static str, Option<bool>)> {
+    crate::perf_flags::profile_flags().into_iter()
+        .chain(crate::draw::profile_flags())
+        .chain(crate::host::profile_flags())
+}
+
 fn requested_flags() -> impl Iterator<Item = (&'static str, Flag)> {
-    crate::perf_flags::profile_flags().into_iter().map(|(key, _)| {
+    boolean_flags().map(|(key, _)| {
         let value = std::env::var(key).ok();
-        (key, Flag::Bool(value.map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))))
+        (key, Flag::Bool(value.map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "0" | "off")
+                && !(v == "false" && !crate::perf_flags::profile_flags().iter().any(|&(name, _)| name == key))
+        })))
     }).chain(EXTRA_FLAGS.into_iter().map(|key| {
         (key, requested_extra_flag(key, std::env::var(key).ok().as_deref()))
     }))
@@ -598,7 +690,7 @@ fn effective_flags() -> Vec<(&'static str, Flag)> {
         Flag::Number(parts),
         Flag::Number(weight),
     ];
-    crate::perf_flags::profile_flags().into_iter().map(|(key, state)| (key, Flag::Bool(state)))
+    boolean_flags().map(|(key, state)| (key, Flag::Bool(state)))
         .chain(EXTRA_FLAGS.into_iter().zip(values)).collect()
 }
 
@@ -750,6 +842,21 @@ mod tests {
     }
 
     #[test]
+    fn millions_of_adjacent_samples_keep_exact_union_and_out_of_order_merges() {
+        let mut queue = Queue::default();
+        for i in 0..3_900_000u64 {
+            assert!(queue.add(1000, span(i + 10, i + 11, 1)));
+        }
+        assert_eq!(queue.intervals.len(), 1);
+        assert_eq!(queue.union_ms(), Some(3_900_000.0));
+        queue.add(1000, span(1, 5, 1));
+        queue.add(1000, span(5, 10, 1));
+        assert_eq!(queue.intervals.len(), 1);
+        assert_eq!(queue.union_ms(), Some(3_900_009.0));
+        assert!(!queue.union_truncated);
+    }
+
+    #[test]
     fn missed_frames_and_previous_sessions_cannot_create_long_frame_samples() {
         let start = Instant::now();
         let mut session = Session::new(3, start);
@@ -767,7 +874,9 @@ mod tests {
         for id in 0..MAX_LABELS as u64 {
             assert!(queue.add(1000, span(10, 20, id)));
         }
-        assert!(!queue.add(1000, span(10, 20, u64::MAX)));
+        assert!(queue.add(1000, span(10, 20, u64::MAX)));
+        assert_eq!(queue.label_overflow, 1);
+        assert_eq!(queue.duration.count, MAX_LABELS as u64 + 1);
         assert_eq!(queue.labels.len(), MAX_LABELS);
         assert_eq!(queue.rank(false).len(), 100);
         let (tx, _rx) = mpsc::sync_channel(1);
@@ -784,11 +893,11 @@ mod tests {
         let options = Options {
             mode: Mode::Advanced, duration: Duration::from_secs(30), warmup: Duration::ZERO, every: 4, seed: 42,
         };
-        let build = Metadata { recording_priority: || None, upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x" };
+        let build = Metadata { recording_priority: || None, population: || [1.0; 5], upstream: "0.7.1", build: "test", commit: None, game: None, console: "series-x" };
         Session::new(1, start).save(&root, &build, options, start, true, Counters::default()).unwrap();
         let folder = fs::read_dir(root.join("benchmarks")).unwrap().next().unwrap().unwrap().path();
         let summary = fs::read_to_string(folder.join("summary.json")).unwrap();
-        assert!(summary.contains("\"schema_version\": 2"));
+        assert!(summary.contains("\"schema_version\": 3"));
         assert!(summary.contains("\"stopped_early\": true"));
         assert!(summary.contains("\"profile_data_incomplete\": true"));
         assert!(summary.contains("\"average_rendered_fps\": null"));

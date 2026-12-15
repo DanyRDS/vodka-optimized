@@ -85,7 +85,7 @@
 //! timestamp between, and the report scales what the first took.
 
 use crate::host::HostList;
-use crate::profile::{self, GpuSpan, Label, QuerySlot, Selection};
+use crate::profile::{self, Discard, GpuSpan, Label, QuerySlot, Selection};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -215,6 +215,8 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    // 0 = unexamined, 1 = not timed, 2 = timed; reset with the native recording.
+    state: AtomicU8,
     marks: Mutex<Marks>,
 }
 
@@ -224,12 +226,16 @@ impl OnList {
     }
 
     /// For a list taken into use again.
-    pub(crate) fn reset(&self) {
+    pub(crate) fn reset(&self) { self.reset_as(Discard::Reset); }
+
+    pub(crate) fn reset_as(&self, reason: Discard) {
         if !on() {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.state.store(0, Ordering::Relaxed);
         let mut m = self.marks();
+        if let Some(selection) = m.capture.take() { selection.discard(reason); }
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
         (m.examined, m.capture, m.overflow) = (false, None, false);
@@ -317,8 +323,10 @@ fn mark_kind(
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, None, name, label);
+    if list.zones.state.load(Ordering::Relaxed) != 1
+        && list.zones.key.load(Ordering::Relaxed) != key
+    {
+        marked(&list.list, &list.zones, key, scope, None, || list.flush_pending_barriers(), name, label);
     }
 }
 
@@ -352,6 +360,7 @@ fn marked(
     key: u64,
     scope: Option<&'static str>,
     selection: Option<Option<Selection>>,
+    before_timestamp: impl FnOnce(),
     name: impl FnOnce() -> Cow<'static, str>,
     label: impl FnOnce() -> Option<Label>,
 ) {
@@ -376,6 +385,7 @@ fn marked(
             }
         }
     }
+    zones.state.store(if m.on { 2 } else { 1 }, Ordering::Relaxed);
     if !m.on {
         return;
     }
@@ -389,10 +399,12 @@ fn marked(
     }
     let at = m.marks.len() as u32;
     if let Some(stamps) = &m.stamps {
+        // Keep the required barrier flush immediately before a real timestamp only.
+        before_timestamp();
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    let profiled = m.capture.as_ref().is_some_and(|capture| capture.selected).then(label).flatten();
+    let profiled = m.capture.as_ref().is_some_and(|capture| capture.selected).then(label).flatten().map(|mut label| { label.scope = scope; label });
     // User-provided shader names are for the legacy log / Tracy only.
     let display = if times() || larp_tracy::ON { name() } else { Cow::Borrowed("") };
     m.marks.push(Mark { scope, name: display, label: profiled });
@@ -502,7 +514,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     (layer.list, layer.queue, layer.ahead, layer.prepended, layer.at) =
         (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Some(selection), || Cow::Borrowed(name), || Some(profile_kind(name)));
+    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Some(selection), || {}, || Cow::Borrowed(name), || Some(profile_kind(name)));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
@@ -677,7 +689,7 @@ pub(crate) fn layers_unread() {
     SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     for layer in &layers {
-        layer.zones.reset();
+        layer.zones.reset_as(Discard::Synchronous);
     }
     keep_layer_shells(layers);
 }

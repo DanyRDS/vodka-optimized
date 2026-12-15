@@ -49,6 +49,7 @@ pub fn run(
         match larp_core::config::benchmark_profile() {
             Ok(root) => larp_gpu::profile::configure(mode, root, larp_gpu::profile::Metadata {
                 recording_priority: larp_hle::modules::placement::recording_priority_observed,
+                population: larp_hle::population::profile_scales,
                 upstream: env!("VODKA_UPSTREAM_VERSION"),
                 build: env!("VODKA_BUILD_ID"),
                 commit: option_env!("VODKA_COMMIT_SHA"),
@@ -331,7 +332,6 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());

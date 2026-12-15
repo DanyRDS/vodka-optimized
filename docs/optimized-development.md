@@ -2,7 +2,7 @@
 
 ## Build and test
 
-The current upstream baseline is VODKA 0.7.1. On Windows, use rustup with the checkout's toolchain, Visual Studio Build Tools (C++ x64 and Windows SDK), x64 DXC, Node.js 24 and pnpm 11.21.0. Set `DXC` to the x64 compiler if SDK discovery needs an override. The launcher uses the Microsoft Edge WebView2 Runtime.
+The current upstream baseline is VODKA 0.7.3. See [upgrading from 0.7.1](updating-to-0.7.3.md). On Windows, use rustup with the checkout's toolchain, Visual Studio Build Tools (C++ x64 and Windows SDK), x64 DXC, Node.js 24 and pnpm 11.21.0. Set `DXC` to the x64 compiler if SDK discovery needs an override. The launcher uses the Microsoft Edge WebView2 Runtime.
 
 ```powershell
 .\scripts\tests\build-release.ps1

@@ -43,6 +43,8 @@ printf '%s\0' "$@" > "$RECORD"
 printf '%s\n' "$PWD" "$WINEDLLOVERRIDES" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" \
     "$LARP_SHADER_REPLACE" "${PRESSURE_VESSEL_FILESYSTEMS_RW:-}" "${PROTONPATH:-}" "$WINEPREFIX" > "$RECORD.env"
 printf '%s\n' "${LARP_FSR_PATH:-}" "${LARP_DLSS_PATH:-}" "${LARP_MNK_BINDINGS:-}" > "$RECORD.paths"
+printf '%s\n' "${LARP_LOG_FILE:-}" > "$RECORD.log-path"
+printf '%s\n' "${LARP_OPTIMIZED_PROFILE_ROOT:-}" > "$RECORD.profile"
 exit "${STATUS:-0}"
 STUB
 cp "$scratch/bin/umu-run" "$scratch/bin/wine"
@@ -51,7 +53,7 @@ export HOME="$scratch/home" PATH="$scratch/bin:/usr/bin:/bin" RECORD="$scratch/a
 export PROTONPATH="$scratch/Proton" VODKA_RUNNER=proton WINEPREFIX="$scratch/prefix"
 export LARP_LINUX_DATA="$scratch/saves" LARP_LINUX_CACHE="$scratch/cache"
 export WINEDLLOVERRIDES='test=n' PRESSURE_VESSEL_FILESYSTEMS_RW='/existing'
-unset CARGO_TARGET_DIR WINE LARP_GAME_EXE
+unset CARGO_TARGET_DIR WINE LARP_GAME_EXE LARP_LOG_FILE
 cd -- "$scratch"
 
 reject() {
@@ -64,7 +66,8 @@ reject() {
     grep -Fq -- "$expected" "$scratch/error" || { cat "$scratch/error" >&2; exit 1; }
 }
 
-reject 'Missing Microsoft shader compiler' bash "$setup" --check
+reject 'selected runtime changed' env VODKA_EXPECTED_CORE="$scratch/other.exe" bash "$setup" --install-compiler
+reject 'Missing Microsoft shader compiler' env VODKA_EXPECTED_CORE="$package/vodka.exe" bash "$setup" --check
 [[ ! -e $RECORD.curl ]]
 compiler=$package/d3dcompiler_47.dll
 printf private > "$package/D3DCompiler_47.dll"
@@ -201,6 +204,35 @@ bash "$run" --prepare full "$literal"
 check_prepare "$package" "$literal" full
 [[ ! -e $scratch/injected && ! -e $LARP_LINUX_DATA/injected ]]
 
+# Reports use the owned XDG profile even with custom data and cache paths.
+LARP_PROFILE=off LARP_OPTIMIZED_PROFILE_ROOT=/wrong bash "$run" "$game"
+grep -Fxq '' "$RECORD.profile"
+report_dir="$scratch/config/vodka-optimized"
+XDG_CONFIG_HOME="$scratch/config" LARP_PROFILE=standard bash "$run" "$game"
+grep -Fxq "Z:${report_dir//\//\\}" "$RECORD.profile"
+
+# Proton can lose stderr. Keep the host path visible and pass a Windows path to the CLI.
+bash "$run" --config 2> "$scratch/notice"
+grep -Fq "$LARP_LINUX_CACHE/last-run.log" "$scratch/notice"
+grep -Fxq "Z:${LARP_LINUX_CACHE//\//\\}\\last-run.log" "$RECORD.log-path"
+bash "$run" --print-env --config > "$scratch/preview"
+grep -Fxq "LARP_LOG_FILE=$(< "$RECORD.log-path")" "$scratch/preview"
+ln -s "$scratch/other" "$LARP_LINUX_CACHE/last-run.log"
+bash "$run" --config 2> "$scratch/notice"
+grep -Fxq '' "$RECORD.log-path"
+grep -Fq 'Skipping non-regular VODKA log' "$scratch/notice"
+unlink "$LARP_LINUX_CACHE/last-run.log"
+printf keep > "$LARP_LINUX_CACHE/last-run.log"
+LARP_LOG_FILE='' bash "$run" --config 2> "$scratch/notice"
+grep -Fxq '' "$RECORD.log-path"
+grep -Fxq keep "$LARP_LINUX_CACHE/last-run.log"
+[[ $(< "$scratch/notice") != *last-run.log* ]]
+LARP_LOG_FILE='/run/media/deck/My Logs/session.log' bash "$run" --config
+grep -Fxq 'Z:\run\media\deck\My Logs\session.log' "$RECORD.log-path"
+grep -Fq '/run/media/deck/My Logs' "$RECORD.env"
+LARP_LOG_FILE='C:\logs\session.log' bash "$run" --config
+grep -Fxq 'C:\logs\session.log' "$RECORD.log-path"
+
 # Absolute Linux overrides pass through the same Z: mapping as the game.
 # The paths need not exist for --print-env. No access to /run/media is needed.
 LARP_FSR_PATH='/run/media/deck/External Drive/fsr' LARP_DLSS_PATH='C:\native\dlss' \
@@ -209,6 +241,37 @@ grep -Fxq 'Z:\run\media\deck\External Drive\fsr' "$RECORD.paths"
 grep -Fxq 'C:\native\dlss' "$RECORD.paths"
 grep -Fxq "Z:${scratch//\//\\}\\my keys.ini" "$RECORD.paths"
 grep -Fq '/run/media/deck/External Drive/fsr' "$RECORD.env"
+
+# Native launcher compatibility modes use the same normalization as --prepare.
+reject 'absolute Linux path' bash "$run" --translate 'Title %1'
+reject 'Invalid game path' bash "$run" "$game"$'\n'
+reject 'newlines' env LARP_LINUX_DATA="$scratch/data"$'\r' bash "$setup"
+reject 'absolute Linux' env LARP_FSR_PATH=relative bash "$run" --print-env "$game"
+mapfile -d '' -t paths < <(bash "$setup" --print-layout)
+[[ ${paths[0]} == "$package/vodka.exe" && ${paths[1]} == "$package/shader-replace" ]]
+env -u LARP_LINUX_DATA -u LARP_LINUX_CACHE -u WINEPREFIX XDG_DATA_HOME=bad XDG_CACHE_HOME=bad \
+    bash "$setup" --check > "$scratch/xdg"
+grep -Fxq "Saves: $HOME/.local/share/vodka-optimized/data" "$scratch/xdg"
+grep -Fxq "Cache: $HOME/.cache/vodka-optimized" "$scratch/xdg"
+mkdir -p "$scratch/original-vodka"
+ln -s "$scratch/original-vodka" "$XDG_DATA_HOME/vodka-optimized"
+reject 'default Optimized data path is linked' env -u LARP_LINUX_DATA -u LARP_DATA_DIR bash "$setup" --check
+unlink "$XDG_DATA_HOME/vodka-optimized"
+[[ -z $(ls -A "$scratch/original-vodka") ]]
+[[ ! -e $HOME/.cache/vodka-optimized && ! -e $HOME/.local/share/vodka-optimized ]]
+for mode in prepare-shaders translate; do
+    LARP_GAME_DIR=/wrong bash "$run" "--$mode" "$scratch/Title %1" -- --pipelines
+    mapfile -d '' -t args < "$RECORD"
+    [[ ${#args[@]} == 4 && ${args[1]} == "$mode" && ${args[2]} == "Z:${game_dir//\//\\}" && ${args[3]} == --pipelines ]]
+done
+pack="$scratch/external ' 日本 \$shader"
+mkdir "$pack"
+printf shader > "$pack/test.dxil"
+LARP_SHADER_REPLACE="$pack" LARP_MFG_UNLOCKER=/run/media/test/mfg/file.dll \
+    LARP_DLSS_INT8_DIR=/run/media/test/int8 bash "$run" --prepare-shaders "$game" -- --prepare-mode balanced
+grep -Fxq "Z:${pack//\//\\}" "$RECORD.env"
+grep -Eq '/run/media/test/mfg(:|$)' "$RECORD.env"
+grep -Fq '/run/media/test/int8' "$RECORD.env"
 
 # Also exercise a Linux source checkout with a custom Cargo target directory.
 touch "$package/.larp-root"
@@ -239,7 +302,10 @@ fake_pe 'Wine builtin DLL' '\x64\x86' > "$bin/d3d12.dll"
 reject 'Missing native d3d12.dll' bash "$setup"
 for dll in d3d12 d3d12core dxgi; do fake_pe '' '\x64\x86' > "$bin/$dll.dll"; done
 bash "$run" --config
+grep -Fxq '' "$RECORD.log-path"
 grep -Fxq 'test=n;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n' "$RECORD.env"
+LARP_LOG_FILE="$scratch/wine log.txt" bash "$run" --config
+grep -Fxq "Z:${scratch//\//\\}\\wine log.txt" "$RECORD.log-path"
 bash "$run" "$game"
 cp "$RECORD.env" "$scratch/wine-play.env"
 bash "$run" --prepare fast "$game"

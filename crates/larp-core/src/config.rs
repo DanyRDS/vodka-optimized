@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::policy::ensure_outside_repo;
 
@@ -54,6 +54,12 @@ const APP_ID: &str = "app.danyrds.vodka.optimized";
 
 /// Optimized-owned profile, independent of explicit game data/cache overrides.
 pub fn benchmark_profile() -> Result<PathBuf> {
+    if let Some(root) = std::env::var_os("LARP_OPTIMIZED_PROFILE_ROOT").map(PathBuf::from) {
+        ensure!(root.is_absolute() && matches!(root.file_name().and_then(|name| name.to_str()),
+            Some("vodka-optimized" | PORTABLE_PROFILE)), "invalid Optimized profiler directory");
+        ensure_outside_repo(&root)?;
+        return Ok(root);
+    }
     let data = default_dir("data")?;
     let root = data.parent().context("missing Optimized profile")?;
     ensure_outside_repo(root)?;

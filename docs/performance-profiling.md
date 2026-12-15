@@ -6,7 +6,7 @@ The benchmark measures title frames that reach VODKA's existing F9 frame meter. 
 
 1. In the Windows launcher, open **Settings → Game & Paths** and select **STANDARD** or **ADVANCED** plus a duration of 30, 60, 120 or 300 seconds. Start the game.
 2. Load the scene and press **Ctrl+Shift+F11** while the game window has focus. F9 shows warmup, recording, saving and the result. The default warmup is five seconds. Press the same chord to stop early or cancel warmup.
-3. Wait for **Saved** before closing the game. Open **Open benchmark reports** from the same settings page. The report folder is `benchmarks` in the Optimized profile, independent of custom data or cache locations. Portable Optimized uses the profile alongside its executables when its marker is present.
+3. Wait for **Saved** before closing the game. Open **Open benchmark reports** from the same settings page. The report folder is `benchmarks` in the Optimized profile, independent of custom data or cache locations. Portable Optimized uses the profile alongside its executables when its marker is present. The native Linux launcher stores reports in the `vodka-optimized` XDG configuration directory; the runner maps that directory into the guest.
 
 The chord is distinct from standalone VODKA keys such as F9 and F10. A custom game binding or external software may claim any chord. The profiler reads the key state without consuming it and checks the game window's focus.
 
@@ -31,7 +31,7 @@ GPU marks group adjacent activity by kind or pipeline. A timed interval can incl
 
 ## Report files
 
-Schema version 2 is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. The exporter creates a `COMPLETE` marker after it flushes and closes all report files. Ignore any session without that marker. A forcibly terminated process can leave an incomplete directory.
+Schema version 3 is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. The exporter creates a `COMPLETE` marker after it flushes and closes all report files. Ignore any session without that marker. A forcibly terminated process can leave an incomplete directory.
 
 | File | Contents |
 | --- | --- |
@@ -84,3 +84,19 @@ The flag fields retain their types. Requested values come from the environment; 
 The Windows CI lock probe runs the actual ADVANCED recording-selection path with one and four producers. It reports elapsed nanoseconds per synthetic list alongside a control loop, with no timing threshold. It covers the active-session lookup, reference count, session accounting lock and sampler. Selection runs at the first mark of each eligible recording. Later draw/dispatch marks reuse that selection and the existing per-list lock. The separate heap pool is used for sampled recordings and recycling. The probe does not exercise D3D12 query overhead or measure game FPS.
 
 For the hardware pass, use the same scene and seed for successive captures and confirm that F9 and report files agree. Exercise a short session stopped manually, back-to-back captures, and a busy scene with rapid pipeline changes. Compare the documented OFF, STANDARD and ADVANCED runs with Frame Generation off and inspect lost samples and coverage alongside timings.
+
+### Settings added for 0.7.3
+
+The v2 report adds the requested DLSS INT8 mode and FG override. A successfully loaded INT8 proxy reports its SR and RR modes and configured FG switch in `effective_settings.dlss_int8_proxy`. Actual FG status and multiplier come from the existing runtime probes.
+
+Requested and effective values are also recorded for the bundle, array-view, depth/twin and padded-resource switches. An effective flag remains null until the associated path reads it. This reports the active switch value, independently of whether a particular draw can use that path.
+
+## Schema 3: hardware-run follow-up
+
+ADVANCED no longer enables legacy promoted descriptor counters. Unsampled lists skip timestamp-only barrier flushes; actual marks still flush required barriers. Selection uses per-thread capture references and a sealed atomic count. GPU frequency is cached per host queue. No new waits or rendering changes are intended.
+
+The exporter merges adjacent and overlapping intervals online per queue. The limit is 262144 **disjoint** ranges per queue, not raw timestamps. If exceeded, the union is null and `gpu_aggregation.*.union_truncated` is true; category totals remain usable. Pipeline and shader-signature limits are 16384 distinct groups each; their overflow counters are separate from invalid spans. `shader-signatures.csv` groups across process-local PSOs by shader stage, hash, translation variant and observed title scope; it does not establish shader semantics or individual stage time. RT evidence includes native structure-root bindings. `gpu_discarded_selected_recordings` distinguishes empty/folded/reset/synchronous layer recordings from delivered samples; selected but pending or otherwise unobserved work can remain unaccounted. `host_queue_mode` records whether title compute work is routed to a single Direct, two Direct or true Compute queues.
+
+ADVANCED additionally samples cumulative Windows thread CPU time on the export worker. `cpu-threads.csv` reports differences for matching thread ID and creation timestamp, as a percentage of one logical CPU, not logical-core residency, P/E migration or scheduler wait. Short-lived, inaccessible and failed snapshots can be missing; `cpu_thread_snapshots` reports the count of collected snapshots. Effective settings include texture detail and whether the hook is active, requested/effective crowd and traffic scales, and the RR preset captured at sample time. Texture streaming pressure can still change actual per-resource mips. Shader code, cache formats, pipeline keys and quality defaults are unchanged.
+
+Hardware follow-up: repeat OFF/STANDARD/ADVANCED and validate queue coverage, disjoint-range truncation, signature coverage, CPU snapshots and overhead. Investigate heavy compute and mesh+pixel signatures from actual captures; do not assume their rendering pass or rewrite the shaders without validated evidence.

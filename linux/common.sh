@@ -6,8 +6,10 @@ die() { printf 'VODKA: %s\n' "$*" >&2; exit 1; }
 
 linux_path() {
     local path
-    path=$(realpath -m -- "$1") || return 1
-    [[ $path != *:* && $path != *\\* && $path != *$'\n'* ]] ||
+    [[ $1 != *$'\r'* && $1 != *$'\n'* ]] || die 'Wine paths cannot contain newlines.'
+    # Check trailing newlines in symlink targets before command substitution.
+    IFS= read -r -d '' path < <(realpath -mz -- "$1") || return 1
+    [[ $path != *:* && $path != *\\* && $path != *$'\n'* && $path != *$'\r'* ]] ||
         die "Wine paths cannot contain colons, backslashes or newlines: $1"
     printf '%s\n' "$path"
 }
@@ -42,9 +44,17 @@ layout() {
         shaders=$root/target/shader-replace
     fi
     bin=$(linux_path "$bin")
+    if [[ -n ${LARP_SHADER_REPLACE:-} ]]; then
+        [[ $LARP_SHADER_REPLACE == /* ]] || die 'Use an absolute Linux path for shader replacements.'
+        shaders=$LARP_SHADER_REPLACE
+    fi
     shaders=$(linux_path "$shaders")
     [[ -f $bin/vodka.exe && -r $bin/vodka.exe ]] ||
         die "Missing $bin/vodka.exe. Extract the complete portable ZIP or build with bash linux/build.sh."
+    if [[ -n ${VODKA_EXPECTED_CORE:-} ]]; then
+        [[ $bin/vodka.exe == "$VODKA_EXPECTED_CORE" && ! -L $bin/vodka.exe ]] ||
+            die 'The selected runtime changed. Check the installation.'
+    fi
     compiler=$bin/d3dcompiler_47.dll
     for candidate in "$bin"/[dD]3[dD][cC][oO][mM][pP][iI][lL][eE][rR]_47.[dD][lL][lL]; do
         [[ -e $candidate || -L $candidate ]] || continue
@@ -132,11 +142,28 @@ check_wine_dll() {
 
 runner_paths() {
     local base
-    base=${XDG_DATA_HOME:-$HOME/.local/share}/vodka-optimized
+    [[ ${HOME:-} == /* ]] || die 'Set HOME to an absolute Linux path.'
+    [[ ${XDG_DATA_HOME:-} == /* ]] || XDG_DATA_HOME=$HOME/.local/share
+    [[ ${XDG_CACHE_HOME:-} == /* ]] || XDG_CACHE_HOME=$HOME/.cache
+    base=$XDG_DATA_HOME/vodka-optimized
+    if [[ -z ${LARP_LINUX_DATA:-${LARP_DATA_DIR:-}} ]]; then
+        local default
+        for default in "$base" "$base/data" "$base/data/bindings.ini" "$base/data/7952987A" \
+            "$base/data/7952987A/settings.ini" "$base/data/7952987A/saves"; do
+            [[ ! -L $default ]] || die "The default Optimized data path is linked: $default"
+        done
+    fi
+    if [[ -z ${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-}} ]]; then
+        [[ ! -L $XDG_CACHE_HOME/vodka-optimized && ! -L $XDG_CACHE_HOME/vodka-optimized/shaders ]] ||
+            die 'The default Optimized cache path is linked.'
+    fi
     data=$(state_path "${LARP_LINUX_DATA:-${LARP_DATA_DIR:-$base/data}}")
     cache=$(state_path "${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-optimized}}")
     runner=${VODKA_RUNNER:-proton}
     local custom_prefix=${WINEPREFIX:-}
+    if [[ -z $custom_prefix ]]; then
+        [[ ! -L $base && ! -L $base/$runner ]] || die 'The default Optimized runner prefix is linked.'
+    fi
     WINEPREFIX=$(state_path "${WINEPREFIX:-$base/$runner}")
     export WINEPREFIX
     if [[ -n ${LARP_LINUX_DATA:-${LARP_DATA_DIR:-}}${LARP_LINUX_CACHE:-${LARP_CACHE_DIR:-}}$custom_prefix ]]; then
@@ -149,11 +176,14 @@ runner_paths() {
         die 'Keep the Wine prefix separate from saves and cache.'
     case $runner in
         proton)
+            [[ -z ${PROTONPATH:-} || $PROTONPATH == /* ]] || die 'Use an absolute Linux path for PROTONPATH.'
             PROTONPATH=$(find_proton)
             export PROTONPATH GAMEID=${GAMEID:-umu-default}
             command_path=$(type -P umu-run) || die 'Install umu-launcher to provide umu-run.'
             ;;
         wine)
+            [[ ${WINE:-} != */* || $WINE == /* ]] || die 'Use an absolute Linux path for WINE.'
+            [[ ${WINE:-} != *$'\n'* && ${WINE:-} != *$'\r'* ]] || die 'Invalid Wine path.'
             command_path=$(type -P "${WINE:-wine}") || die 'Install Wine or set WINE to its executable.'
             [[ -d $WINEPREFIX/drive_c && $WINEPREFIX/dosdevices/z: -ef / ]] ||
                 die 'Select an initialized 64-bit Wine prefix with a Z: mapping to / using WINEPREFIX.'
