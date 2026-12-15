@@ -334,7 +334,7 @@ fn array_adaptation_keeps_plane_and_lod_and_bundle_order() {
 }
 
 fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
-    if !crate::cardzones::draws_by_pipeline() {
+    if !crate::cardzones::times() {
         return;
     }
     if uav {
@@ -367,7 +367,7 @@ fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
 
 #[inline]
 fn inc_promoted_more(idx: usize, n: u64) {
-    if crate::cardzones::draws_by_pipeline() {
+    if crate::cardzones::times() {
         PROMOTED_MORE_STATS[idx].fetch_add(n, Ordering::Relaxed);
     }
 }
@@ -378,14 +378,14 @@ const BUNDLE_SLOTS_AT_ONCE: u32 = 64;
 
 #[inline]
 fn inc_promoted_srv(idx: usize) {
-    if crate::cardzones::draws_by_pipeline() {
+    if crate::cardzones::times() {
         PROMOTED_SRV_STATS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[inline]
 fn inc_promoted_table_srv(idx: usize) {
-    if crate::cardzones::draws_by_pipeline() {
+    if crate::cardzones::times() {
         PROMOTED_TABLE_SRV_STATS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }

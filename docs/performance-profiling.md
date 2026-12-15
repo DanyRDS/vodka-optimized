@@ -31,7 +31,7 @@ GPU marks group adjacent activity by kind or pipeline. A timed interval can incl
 
 ## Report files
 
-Schema version 2 is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. The exporter creates a `COMPLETE` marker after it flushes and closes all report files. Ignore any session without that marker. A forcibly terminated process can leave an incomplete directory.
+Schema version 3 is in both JSON documents. Empty CSV cells and JSON `null` mean that a measurement was unavailable. CSV headers identify units. The exporter creates a `COMPLETE` marker after it flushes and closes all report files. Ignore any session without that marker. A forcibly terminated process can leave an incomplete directory.
 
 | File | Contents |
 | --- | --- |
@@ -90,3 +90,13 @@ For the hardware pass, use the same scene and seed for successive captures and c
 The v2 report adds the requested DLSS INT8 mode and FG override. A successfully loaded INT8 proxy reports its SR and RR modes and configured FG switch in `effective_settings.dlss_int8_proxy`. Actual FG status and multiplier come from the existing runtime probes.
 
 Requested and effective values are also recorded for the bundle, array-view, depth/twin and padded-resource switches. An effective flag remains null until the associated path reads it. This reports the active switch value, independently of whether a particular draw can use that path.
+
+## Schema 3: hardware-run follow-up
+
+ADVANCED no longer enables legacy promoted descriptor counters. Unsampled lists skip timestamp-only barrier flushes; actual marks still flush required barriers. Selection uses per-thread capture references and a sealed atomic count. GPU frequency is cached per host queue. No new waits or rendering changes are intended.
+
+The exporter merges adjacent and overlapping intervals online per queue. The limit is 262144 **disjoint** ranges per queue, not raw timestamps. If exceeded, the union is null and `gpu_aggregation.*.union_truncated` is true; category totals remain usable. Pipeline and shader-signature limits are 16384 distinct groups each; their overflow counters are separate from invalid spans. `shader-signatures.csv` groups across process-local PSOs by shader stage, hash, translation variant and observed title scope; it does not establish shader semantics or individual stage time. RT evidence includes native structure-root bindings. `gpu_discarded_selected_recordings` distinguishes empty/folded/reset/synchronous layer recordings from delivered samples; selected but pending or otherwise unobserved work can remain unaccounted. `host_queue_mode` records whether title compute work is routed to a single Direct, two Direct or true Compute queues.
+
+ADVANCED additionally samples cumulative Windows thread CPU time on the export worker. `cpu-threads.csv` reports differences for matching thread ID and creation timestamp, as a percentage of one logical CPU, not logical-core residency, P/E migration or scheduler wait. Short-lived, inaccessible and failed snapshots can be missing; `cpu_thread_snapshots` reports the count of collected snapshots. Effective settings include texture detail and whether the hook is active, requested/effective crowd and traffic scales, and the RR preset captured at sample time. Texture streaming pressure can still change actual per-resource mips. Shader code, cache formats, pipeline keys and quality defaults are unchanged.
+
+Hardware follow-up: repeat OFF/STANDARD/ADVANCED and validate queue coverage, disjoint-range truncation, signature coverage, CPU snapshots and overhead. Investigate heavy compute and mesh+pixel signatures from actual captures; do not assume their rendering pass or rewrite the shaders without validated evidence.
