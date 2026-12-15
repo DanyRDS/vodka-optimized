@@ -304,6 +304,9 @@ impl Session {
             dlss_int8_requested(),
             requested("LARP_DLSS_INT8_FG", &["0", "1"]),
             flags_json(requested_flags()))?;
+        let [hits, misses, bypass] = crate::rt::profile_prebuild_cache();
+        let [positions, structures, geometry] = crate::sparse::profile_early_bytes();
+        writeln!(header, "  \"urban_rt_counters_process_total\": {{\"prebuild_hits\": {hits}, \"prebuild_misses\": {misses}, \"prebuild_bypass\": {bypass}, \"early_positions_unmap_bytes\": {positions}, \"early_structures_unmap_bytes\": {structures}, \"early_geometry_unmap_bytes\": {geometry}}},")?;
         let first = self.windows.first().map(|(_, m)| &m.effective);
         let last = self.windows.last().map(|(_, m)| &m.effective);
         let changes = self.windows.windows(2).filter(|pair| pair[0].1.effective != pair[1].1.effective).count();

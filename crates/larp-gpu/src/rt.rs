@@ -3657,8 +3657,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = cached_prebuild(ready, job.top, &inputs, &geometries, instances);
 }
 
 thread_local! {
@@ -4088,6 +4087,95 @@ fn host_inputs(
     }
 }
 
+// The device in READY is created once for the process. The cache is
+// thread-local, holds only numeric sizes, and never stores guest pointers.
+thread_local! {
+    static PREBUILD_CACHE: std::cell::RefCell<crate::urban_rt_policy::SizeCache> =
+        std::cell::RefCell::new(crate::urban_rt_policy::SizeCache::new(512));
+}
+static PREBUILD_HITS: AtomicU64 = AtomicU64::new(0);
+static PREBUILD_MISSES: AtomicU64 = AtomicU64::new(0);
+static PREBUILD_BYPASS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn profile_prebuild_cache() -> [u64; 3] {
+    [PREBUILD_HITS.load(Ordering::Relaxed), PREBUILD_MISSES.load(Ordering::Relaxed),
+        PREBUILD_BYPASS.load(Ordering::Relaxed)]
+}
+
+fn prebuild_key(
+    top: bool,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: u64,
+) -> Option<crate::urban_rt_policy::SizeKey> {
+    use crate::urban_rt_policy::{SizeKey, TriangleKey};
+    if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY
+        || (!top && (geometries.len() > 16 || geometries.len() != inputs.NumDescs as usize))
+    {
+        return None;
+    }
+    let mut shapes = Vec::with_capacity(if top { 0 } else { geometries.len() });
+    if !top {
+        for g in geometries {
+            if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                return None;
+            }
+            // SAFETY: the active union member is triangles.
+            let t = unsafe { g.Anonymous.Triangles };
+            shapes.push(TriangleKey {
+                flags: g.Flags.0,
+                index_format: t.IndexFormat.0,
+                vertex_format: t.VertexFormat.0,
+                index_count: t.IndexCount,
+                vertex_count: t.VertexCount,
+                vertex_stride: t.VertexBuffer.StrideInBytes,
+                transform_present: t.Transform3x4 != 0,
+                index_present: t.IndexBuffer != 0,
+                vertex_present: t.VertexBuffer.StartAddress != 0,
+            });
+        }
+    }
+    Some(SizeKey { top, flags: inputs.Flags.0, count: inputs.NumDescs,
+        instances_present: top && instances != 0, shapes })
+}
+
+fn cached_prebuild(
+    ready: &Ready,
+    top: bool,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: u64,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let query = || {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: all descriptions live through the call. D3D12 may inspect
+        // address presence but does not dereference GPU virtual addresses.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        info
+    };
+    let Some(key) = crate::perf_flags::rt_prebuild_cache()
+        .then(|| prebuild_key(top, inputs, geometries, instances)).flatten()
+    else {
+        PREBUILD_BYPASS.fetch_add(1, Ordering::Relaxed);
+        return query();
+    };
+    if let Some([result, scratch, update]) = PREBUILD_CACHE.with(|c| c.borrow().get(&key)) {
+        PREBUILD_HITS.fetch_add(1, Ordering::Relaxed);
+        return D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+            ResultDataMaxSizeInBytes: result,
+            ScratchDataSizeInBytes: scratch,
+            UpdateScratchDataSizeInBytes: update,
+        };
+    }
+    PREBUILD_MISSES.fetch_add(1, Ordering::Relaxed);
+    // No cache borrow (or global lock) while calling the driver.
+    let info = query();
+    PREBUILD_CACHE.with(|c| c.borrow_mut().insert(key, [
+        info.ResultDataMaxSizeInBytes, info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes,
+    ]));
+    info
+}
+
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,
 /// info)`: the sizes (result, scratch, update scratch) the title is told for a structure of the
 /// 24-byte D3D12 inputs at `inputs` (descriptions as the build's, [`header`] and [`describe`]),
@@ -4128,9 +4216,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = cached_prebuild(ready, h.top, &inputs, &geometries, instances);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {

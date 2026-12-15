@@ -11,8 +11,10 @@ static LARP_UPLOAD_ARENA_AHEAD: OnceLock<bool> = OnceLock::new();
 static LARP_UPLOAD_HEAP_RETAIN: OnceLock<bool> = OnceLock::new();
 static LARP_SHADOW_PRESSURE_TRIM: OnceLock<bool> = OnceLock::new();
 static LARP_PLACE_ZERO_ROOM_SKIP: OnceLock<bool> = OnceLock::new();
+static LARP_SPARSE_PRESSURE_TRIM: OnceLock<bool> = OnceLock::new();
+static LARP_RT_PREBUILD_CACHE: OnceLock<bool> = OnceLock::new();
 
-pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 7] {
+pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 9] {
     [
         ("LARP_UPLOAD_ARENA_SHARED", LARP_UPLOAD_ARENA_SHARED.get().copied()),
         ("LARP_HEAP_GROW_ONE", LARP_HEAP_GROW_ONE.get().copied()),
@@ -21,6 +23,8 @@ pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 7] {
         ("LARP_UPLOAD_HEAP_RETAIN", LARP_UPLOAD_HEAP_RETAIN.get().copied()),
         ("LARP_SHADOW_PRESSURE_TRIM", LARP_SHADOW_PRESSURE_TRIM.get().copied()),
         ("LARP_PLACE_ZERO_ROOM_SKIP", LARP_PLACE_ZERO_ROOM_SKIP.get().copied()),
+        ("LARP_SPARSE_PRESSURE_TRIM", LARP_SPARSE_PRESSURE_TRIM.get().copied()),
+        ("LARP_RT_PREBUILD_CACHE", LARP_RT_PREBUILD_CACHE.get().copied()),
     ]
 }
 
@@ -95,6 +99,16 @@ pub(crate) fn shadow_pressure_trim() -> bool {
 /// Avoid scanning promotion candidates when the placement budget is zero.
 pub(crate) fn place_zero_room_skip() -> bool {
     env_bool(&LARP_PLACE_ZERO_ROOM_SKIP, "LARP_PLACE_ZERO_ROOM_SKIP", "skip shadow promotion scans without placement room")
+}
+
+/// Reclaim unused sparse geometry/RT tiles sooner only under pressure.
+pub(crate) fn sparse_pressure_trim() -> bool {
+    env_bool(&LARP_SPARSE_PRESSURE_TRIM, "LARP_SPARSE_PRESSURE_TRIM", "pressure-aware idle sparse tiles")
+}
+
+/// Cache address-independent DXR size queries on each recording thread.
+pub(crate) fn rt_prebuild_cache() -> bool {
+    env_bool(&LARP_RT_PREBUILD_CACHE, "LARP_RT_PREBUILD_CACHE", "bounded ray tracing prebuild size cache")
 }
 
 #[cfg(test)]
