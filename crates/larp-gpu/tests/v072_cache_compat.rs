@@ -169,10 +169,13 @@ fn pipeline_keys() {
         [
             section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
             section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
-            // The profiler observes this translation but contributes no root parameters.
+            // Only these exact profiler-only initializers are excluded. They do
+            // not contribute to serialized root parameters or pipeline blob keys.
             section(HOST, "fn build(", "let make = |desc:")
                 .replace("\r\n", "\n")
                 .replace("                profile_replaced: !lean && translated.replaced,\n", "")
+                .replace("                profile_id: std::sync::OnceLock::new(),\n", "")
+                .replace("                profile_shaders: std::sync::OnceLock::new(),\n", "")
                 .as_str(),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
