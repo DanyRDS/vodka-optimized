@@ -2762,7 +2762,12 @@ pub(crate) fn profile_memory_enabled() -> bool {
 /// on a hot rendering lock. Missing metrics are omitted, not reported as zero.
 /// Sizes overlap (logical structures, leases and physical backing), not additive.
 pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
-    let mut out = Vec::with_capacity(128);
+    let mut out = Vec::with_capacity(144);
+    out.extend([("top_size_cache_enabled", u64::from(top_size_cache()), "bool"),
+        ("top_size_cache_hits", TOP_SIZE_HITS.load(Ordering::Relaxed), "count"),
+        ("top_size_cache_misses", TOP_SIZE_MISSES.load(Ordering::Relaxed), "count"),
+        ("batch_decode_reuse_enabled", u64::from(batch_decode_reuse()), "bool"),
+        ("batch_decode_reuse_hits", BATCH_DECODE_HITS.load(Ordering::Relaxed), "count")]);
     out.extend([("recording_dedup_enabled", u64::from(recording_dedup()), "bool"),
         ("recording_duplicate_refs_skipped", PRIOR_DUPLICATES.load(Ordering::Relaxed), "count"),
         ("slab_size_classes_enabled", u64::from(slab_size_classes()), "bool"),
@@ -4302,6 +4307,51 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
+// The device is process-lifetime READY. Cache only TLAS sizes: the complete
+// scalar input tuple is sufficient, with address presence preserved. No BLAS
+// geometry hashes or cached GPU data. Thread-local bounded map avoids contention.
+type TopSizeKey = (i32, i32, u32, i32, bool);
+thread_local! {
+    static TOP_SIZE_CACHE: std::cell::RefCell<BTreeMap<TopSizeKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+static TOP_SIZE_HITS: AtomicU64 = AtomicU64::new(0);
+static TOP_SIZE_MISSES: AtomicU64 = AtomicU64::new(0);
+fn top_size_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_TOP_SIZE_CACHE").as_deref() == Ok("1"))
+}
+
+fn query_prebuild(ready: &Ready, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS)
+    -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let query = || {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: caller retains the descriptions through the synchronous query.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        info
+    };
+    if !top_size_cache() || inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
+        return query();
+    }
+    // SAFETY: host_inputs sets InstanceDescs for TOP_LEVEL.
+    let key = (inputs.Type.0, inputs.Flags.0, inputs.NumDescs, inputs.DescsLayout.0,
+        unsafe { inputs.Anonymous.InstanceDescs != 0 });
+    TOP_SIZE_CACHE.with(|cache| {
+        if let Some(info) = cache.borrow().get(&key).copied() {
+            TOP_SIZE_HITS.fetch_add(1, Ordering::Relaxed);
+            return info;
+        }
+        TOP_SIZE_MISSES.fetch_add(1, Ordering::Relaxed);
+        let info = query();
+        if info.ResultDataMaxSizeInBytes != 0 {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= 512 { cache.clear(); }
+            cache.insert(key, info);
+        }
+        info
+    })
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -4323,7 +4373,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = query_prebuild(ready, &inputs);
 }
 
 thread_local! {
@@ -4793,9 +4843,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = query_prebuild(ready, &inputs);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -5126,12 +5174,22 @@ mod indexed_table_tests {
 /// result is read-only after the UAV transition, through the list's own hold.
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
-#[derive(Default)]
-struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
+struct LastDecode<const N: usize> {
+    last: Option<(u64, [u32; N], u64)>,
+    batch: BTreeMap<(u64, [u32; N]), u64>,
+}
+impl<const N: usize> Default for LastDecode<N> {
+    fn default() -> Self { Self { last: None, batch: BTreeMap::new() } }
+}
+fn batch_decode_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_BATCH_DECODE_REUSE").as_deref() == Ok("1"))
+}
+static BATCH_DECODE_HITS: AtomicU64 = AtomicU64::new(0);
 
 impl<const N: usize> LastDecode<N> {
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.0
+        if let Some((old, params, output)) = self.last
             && old == source
             && params == constants
         {
@@ -5139,8 +5197,18 @@ impl<const N: usize> LastDecode<N> {
             DECODES_REUSED.fetch_add(1, Ordering::Relaxed);
             return output;
         }
+        if batch_decode_reuse() {
+            if let Some(&output) = self.batch.get(&(source, constants)) {
+                self.last = Some((source, constants, output));
+                BATCH_DECODE_HITS.fetch_add(1, Ordering::Relaxed);
+                return output;
+            }
+        }
         dispatch();
-        self.0 = Some((source, constants, next));
+        self.last = Some((source, constants, next));
+        if batch_decode_reuse() && self.batch.len() < 4096 {
+            self.batch.insert((source, constants), next);
+        }
         next
     }
 }
