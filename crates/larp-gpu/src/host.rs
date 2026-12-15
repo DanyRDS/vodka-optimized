@@ -218,6 +218,7 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
+    profile_hz: [std::sync::OnceLock<u64>; 2],
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -2399,6 +2400,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         Ok(Host {
             device,
             queues: [queue, compute],
+            profile_hz: std::array::from_fn(|_| std::sync::OnceLock::new()),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -10647,7 +10649,11 @@ impl Host {
 
     pub(crate) fn profile_timestamp_hz(&self, queue: usize) -> Option<u64> {
         // SAFETY: query the clock of the queue that ran this list.
-        unsafe { self.queues.get(queue)?.GetTimestampFrequency().ok() }.filter(|&hz| hz != 0)
+        let slot = self.profile_hz.get(queue)?;
+        if let Some(&hz) = slot.get() { return Some(hz); }
+        let hz = unsafe { self.queues.get(queue)?.GetTimestampFrequency().ok() }.filter(|&hz| hz != 0)?;
+        let _ = slot.set(hz);
+        Some(hz)
     }
 
     /// Signals host queue `queue`'s fence behind what was sent to it: the
@@ -12552,7 +12558,7 @@ impl HostList {
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
-            self.zones.reset();
+            self.zones.reset_as(crate::profile::Discard::Empty);
         }
         #[cfg(feature = "diagnostics")]
         if self.has_gpu_work() && let Some((heap, back)) = self.stamps() {
@@ -12845,7 +12851,7 @@ impl HostList {
     /// with work besides the recorded title barrier batches.
     fn fold_barriers(&self, enabled: bool, take: bool) -> Option<Vec<crate::barriers::Batch>> {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
-            self.zones.reset();
+            self.zones.reset_as(crate::profile::Discard::Folded);
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
             return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
         }

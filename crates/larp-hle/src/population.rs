@@ -194,6 +194,11 @@ pub fn traffic() -> f32 {
     STATE.traffic()
 }
 
+/// Requested crowd/traffic, effective crowd/traffic and effective crowd cap.
+pub fn profile_scales() -> [f32; 5] {
+    [STATE.crowd(), STATE.traffic(), STATE.effective_crowd(), STATE.effective_traffic(), STATE.effective_crowd_cap()]
+}
+
 /// Status string for F10 `crowd_density` diagnostics when crowd hooks are unavailable.
 pub fn crowd_status() -> String {
     STATE.crowd_status()
