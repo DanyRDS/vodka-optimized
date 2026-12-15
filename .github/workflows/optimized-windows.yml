@@ -89,6 +89,13 @@ jobs:
           key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             ${{ steps.tools.outputs.cache }}-
+      - name: Test urban memory and lookup policies (standalone Rust)
+        run: |
+          $testExe = Join-Path $env:RUNNER_TEMP 'urban-policy-tests.exe'
+          rustc --edition=2024 --test crates/larp-gpu/src/urban_policy.rs -o $testExe
+          if ($LASTEXITCODE -ne 0) { throw 'Urban policy test compilation failed.' }
+          & $testExe
+          if ($LASTEXITCODE -ne 0) { throw 'Urban policy tests failed.' }
       - name: Build and verify the portable package
         id: package
         env:
