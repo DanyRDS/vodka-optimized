@@ -245,7 +245,8 @@ impl Session {
             for &(metric, value, unit) in &sample.rt_memory {
                 writeln!(rt_memory, "{elapsed:.6},{metric},{value},{unit},rt_registry")?;
             }
-            for (class, values) in ["positions", "structures"].into_iter().zip(sample.rt_sparse) {
+            writeln!(rt_memory, "{elapsed:.6},rt_memory_enabled,{},bool,config", u8::from(sample.rt_sparse.is_some()))?;
+            for (class, values) in sample.rt_sparse.into_iter().flat_map(|values| ["positions", "structures"].into_iter().zip(values)) {
                 for ((metric, unit), value) in [
                     ("reserved", "bytes"), ("held", "bytes"), ("mapped", "chunks"),
                     ("buffers", "count"), ("whole_fallback_total", "count"), ("refused_total", "count"),

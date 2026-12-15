@@ -344,7 +344,7 @@ struct Memory {
     pools: Vec<(&'static str, u64, u64)>,
     process_working_set: Option<u64>,
     rt_memory: Vec<(&'static str, u64, &'static str)>,
-    rt_sparse: [[u64; 6]; 2],
+    rt_sparse: Option<[[u64; 6]; 2]>,
     threads: Option<Vec<ThreadCpu>>,
 }
 
@@ -418,6 +418,7 @@ fn sample_memory(present_interval: Option<u32>) -> Memory {
     let sampled_at = Instant::now();
     let [local, shared] = crate::host::host().map_or([None, None], |host| host.profile_video_memory());
     let account = crate::hostmem::now();
+    let rt_enabled = crate::rt::profile_memory_enabled();
     Memory {
         sampled_at,
         effective: report::Effective::sample(present_interval),
@@ -430,11 +431,11 @@ fn sample_memory(present_interval: Option<u32>) -> Memory {
         pools: crate::hostmem::POOLS.iter().zip(account.pools)
             .map(|(pool, [local, nonlocal])| (pool.name(), local, nonlocal)).collect(),
         process_working_set: working_set(),
-        rt_memory: crate::rt::profile_memory(),
-        rt_sparse: [
+        rt_memory: if rt_enabled { crate::rt::profile_memory() } else { Vec::new() },
+        rt_sparse: rt_enabled.then(|| [
             crate::sparse::profile_memory(crate::sparse::Class::Positions),
             crate::sparse::profile_memory(crate::sparse::Class::Structures),
-        ],
+        ]),
         threads: if advanced() { sample_threads() } else { None },
     }
 }
