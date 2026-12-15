@@ -735,7 +735,6 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[cfg(windows)]
     #[test]
     fn defaults_are_under_the_optimized_profile() {
         let dir = tempfile::tempdir().unwrap();

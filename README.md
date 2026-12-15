@@ -1,6 +1,6 @@
 # VODKA Optimized
 
-VODKA Optimized is a performance-focused fork of VODKA 0.7.3. See [upgrading from 0.7.1](docs/updating-to-0.7.3.md).
+VODKA Optimized is a performance-focused fork of VODKA 0.7.5. See [upgrading to 0.7.5](docs/updating-to-0.7.5.md).
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
@@ -41,7 +41,7 @@ Keep `vodka-launcher.exe` beside `vodka.exe`. Start on **Play**, choose your gam
 
 To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro Movies** before starting the game.
 
-Install or roll back Optimized builds by downloading and verifying the corresponding Actions artifact. In-app updates and previous-version downloads are disabled in Optimized builds.
+Use Check updates to install verified Optimized releases from this fork. For experimental builds or manual rollback, download and verify the corresponding Actions artifact. Upstream VODKA packages are not accepted by the Optimized updater.
 
 ### First-person camera
 
