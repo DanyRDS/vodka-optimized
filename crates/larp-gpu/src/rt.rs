@@ -2286,12 +2286,20 @@ struct Slabs {
     leases: u64,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leased: u64,
+    // Only instrumented allocations; never retain a GPU resource here.
+    tracked: BTreeMap<(u64, u64), (u64, std::time::Instant)>,
+    allocated_total: u64,
+    released_total: u64,
+    allocated_bytes_total: u64,
+    released_bytes_total: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
 
-static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
+static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0,
+    tracked: BTreeMap::new(), allocated_total: 0, released_total: 0,
+    allocated_bytes_total: 0, released_bytes_total: 0 });
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2352,6 +2360,11 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
+        if profile_memory_enabled() {
+            s.tracked.insert((id, at), (len, std::time::Instant::now()));
+            s.allocated_total += 1;
+            s.allocated_bytes_total += len;
+        }
         Some(Lease { slab: id, at, len, resource, gpu })
     }
 }
@@ -2362,6 +2375,10 @@ impl Drop for Lease {
             let mut s = slabs();
             s.leases -= 1;
             s.leased -= self.len;
+            if let Some((len, _)) = s.tracked.remove(&(self.slab, self.at)) {
+                s.released_total += 1;
+                s.released_bytes_total += len;
+            }
             match s.by_id.get_mut(&self.slab) {
                 Some(b) => {
                     b.free.give(self.at, self.len);
@@ -2376,6 +2393,131 @@ impl Drop for Lease {
             crate::host::retire(b.resource);
         }
     }
+}
+
+/// Enabled for profiling by default; 0 disables deep snapshots and lease tracking.
+pub(crate) fn profile_memory_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_RT_MEMORY").as_deref() != Ok("0")
+        && matches!(std::env::var("LARP_PROFILE").as_deref(), Ok("standard" | "advanced")))
+}
+
+/// Best-effort profiler snapshot; take at most one lock at a time, never wait
+/// on a hot rendering lock. Missing metrics are omitted, not reported as zero.
+/// Sizes overlap (logical structures, leases and physical backing), not additive.
+pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
+    let mut out = Vec::with_capacity(96);
+    out.push(("live_cache_cleanup_enabled", 0, "bool"));
+    if let Ok(map) = MAP.try_read() {
+        let (mut blas, mut tlas, mut blas_bytes, mut tlas_bytes, mut pending) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        // Deduplicate by live slab/range identity; no Arc clones or ownership changes.
+        let mut direct = BTreeMap::new();
+        let mut tlas_holds = BTreeMap::new();
+        let mut seen_holds = BTreeSet::new();
+        if let Some(map) = map.as_ref() {
+            for s in map.values() {
+                for g in s.readers() {
+                    if let Some(l) = &g.lease { direct.insert((l.slab, l.at), l.len); }
+                    if let Some(h) = &g.holds {
+                        if seen_holds.insert(Arc::as_ptr(h) as usize) {
+                            for l in &h.leases { tlas_holds.insert((l.slab, l.at), l.len); }
+                        }
+                    }
+                }
+                pending += s.pending.len() as u64;
+                if s.top { tlas += 1; tlas_bytes += s.size; }
+                else { blas += 1; blas_bytes += s.size; }
+            }
+        }
+        let direct_bytes: u64 = direct.values().copied().sum();
+        let tlas_bytes_held: u64 = tlas_holds.values().copied().sum();
+        let tlas_only: u64 = tlas_holds.iter().filter(|(k, _)| !direct.contains_key(*k)).map(|(_, v)| *v).sum();
+        out.extend([("registry_direct_lease_bytes", direct_bytes, "bytes"),
+            ("registry_tlas_hold_lease_bytes", tlas_bytes_held, "bytes"),
+            ("registry_tlas_not_direct_lease_bytes", tlas_only, "bytes")]);
+        out.extend([("blas_count", blas, "count"), ("tlas_count", tlas, "count"),
+            ("blas_logical_bytes", blas_bytes, "bytes"), ("tlas_logical_bytes", tlas_bytes, "bytes"),
+            ("pending_generations", pending, "count")]);
+    }
+    if let Ok(s) = SLABS.try_lock() {
+        let capacity: u64 = s.by_id.values().map(|b| b.len).sum();
+        let mut occupancy = [0u64; 5];
+        let mut occupancy_bytes = [0u64; 5];
+        let mut largest_free = 0u64;
+        let mut free_runs = 0u64;
+        for b in s.by_id.values() {
+            let percent = b.used.saturating_mul(100) / b.len.max(1);
+            let bucket = match percent { 0..=9 => 0, 10..=24 => 1, 25..=49 => 2, 50..=74 => 3, _ => 4 };
+            occupancy[bucket] += 1;
+            occupancy_bytes[bucket] += b.len;
+            largest_free = largest_free.max(b.free.0.values().copied().max().unwrap_or(0));
+            free_runs += b.free.0.len() as u64;
+        }
+        for ((count, bytes), (n, size)) in [
+            ("slabs_fill_lt10_count", "slabs_fill_lt10_bytes"),
+            ("slabs_fill_10_24_count", "slabs_fill_10_24_bytes"),
+            ("slabs_fill_25_49_count", "slabs_fill_25_49_bytes"),
+            ("slabs_fill_50_74_count", "slabs_fill_50_74_bytes"),
+            ("slabs_fill_ge75_count", "slabs_fill_ge75_bytes"),
+        ].into_iter().zip(occupancy.into_iter().zip(occupancy_bytes)) {
+            out.extend([(count, n, "count"), (bytes, size, "bytes")]);
+        }
+        let now = std::time::Instant::now();
+        let mut oldest_ms = 0u64;
+        let mut aged_bytes = [0u64; 3];
+        for &(len, born) in s.tracked.values() {
+            let ms = now.saturating_duration_since(born).as_millis().min(u64::MAX as u128) as u64;
+            oldest_ms = oldest_ms.max(ms);
+            for (i, limit) in [10_000, 60_000, 120_000].into_iter().enumerate() {
+                if ms >= limit { aged_bytes[i] += len; }
+            }
+        }
+        out.extend([("slab_largest_free_range", largest_free, "bytes"), ("slab_free_runs", free_runs, "count"),
+            ("lease_tracked_count", s.tracked.len() as u64, "count"), ("lease_oldest_ms", oldest_ms, "ms"),
+            ("lease_age_ge10s_bytes", aged_bytes[0], "bytes"), ("lease_age_ge60s_bytes", aged_bytes[1], "bytes"),
+            ("lease_age_ge120s_bytes", aged_bytes[2], "bytes"), ("lease_allocated_total", s.allocated_total, "count"),
+            ("lease_released_total", s.released_total, "count"), ("lease_allocated_bytes_total", s.allocated_bytes_total, "bytes"),
+            ("lease_released_bytes_total", s.released_bytes_total, "bytes")]);
+        out.extend([("prebuilt_leases", s.leases, "count"), ("prebuilt_leased_bytes", s.leased, "bytes"),
+            ("prebuilt_slab_bytes", capacity, "bytes"), ("prebuilt_slab_free_bytes", capacity.saturating_sub(s.leased), "bytes")]);
+    }
+    if let Ok(p) = POOL.try_lock() {
+        if let Some(p) = p.as_ref() {
+            out.extend([("position_pool_capacity", p.size, "bytes"), ("position_pool_used", p.used, "bytes"),
+                ("position_copy_bytes", p.copy_bytes, "bytes"), ("instance_array_bytes", p.array_bytes, "bytes")]);
+        }
+    }
+    if let Ok(b) = BLOCKS.try_lock() {
+        let (mut reserved, mut whole) = (0u64, 0u64);
+        for block in b.by_gpu.values() {
+            if block.sparse.is_some() { reserved += block.width; } else { whole += block.width; }
+        }
+        out.extend([("title_block_reserved", reserved, "bytes"), ("title_block_whole", whole, "bytes")]);
+    }
+    if let Ok(c) = LIVE.try_read() {
+        let mut lease_refs = 0u64;
+        let mut span_refs = 0u64;
+        let mut range_refs = 0u64;
+        let mut unique = BTreeMap::new();
+        for (_, live) in c.iter() {
+            lease_refs += live.holds.leases.len() as u64;
+            for l in &live.holds.leases { unique.insert((l.slab, l.at), l.len); }
+            span_refs += live.holds.spans.len() as u64;
+            range_refs += live.ranges.len() as u64;
+        }
+        out.push(("live_cache_unique_lease_bytes", unique.values().copied().sum::<u64>(), "bytes"));
+        out.extend([("live_shared_entries", u64::from(c.as_ref().is_some_and(|(_, l)| l.list.is_none())), "count"),
+            ("live_scoped_entries", u64::from(c.as_ref().is_some_and(|(_, l)| l.list.is_some())), "count"),
+            ("live_lease_refs", lease_refs, "count"), ("live_span_refs", span_refs, "count"),
+            ("live_range_refs", range_refs, "count")]);
+    }
+    if let Ok(c) = LIVE_SLAB.try_lock() {
+        if let Some(c) = c.as_ref() {
+            out.extend([("live_current_slab_capacity", c.slab.cap, "bytes"), ("live_current_slab_cursor", c.used, "bytes")]);
+        }
+    }
+    out.push(("rehydrate_scratch_peak_per_call", SCRATCH_MOST.load(Ordering::Relaxed), "bytes"));
+    out
 }
 
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).

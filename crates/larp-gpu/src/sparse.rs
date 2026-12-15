@@ -617,6 +617,14 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     }
 }
 
+/// Read-only profiler sample. Held bytes include allocated chunks pending map or unmap;
+/// mapped is a chunk count, not a byte count. Do not reset the diagnostic counters.
+pub(crate) fn profile_memory(class: Class) -> [u64; 6] {
+    let i = class as usize;
+    let get = |a: &[AtomicU64; CLASSES]| a[i].load(Ordering::Relaxed);
+    [get(&RESERVED), get(&HELD), get(&MAPPED), get(&BUFFERS), get(&WHOLE), get(&REFUSED)]
+}
+
 /// A class's counts for the ray-tracing report.
 #[cfg(feature = "diagnostics")]
 pub(crate) struct Counts {
