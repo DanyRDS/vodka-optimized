@@ -1,5 +1,4 @@
 use std::{
-    cmp::Ordering,
     collections::BTreeSet,
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
@@ -8,6 +7,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+#[cfg(test)]
+use std::cmp::Ordering;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,7 +22,7 @@ mod history;
 mod install;
 pub use history::previous_releases;
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "DanyRDS/vodka-optimized";
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -39,40 +40,19 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
+/// Only this fork's GitHub releases are an update channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-    Mirror,
-}
+pub enum Source { GitHub }
 
 impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
-    }
-
-    fn api(self) -> &'static str {
-        match self {
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
-        }
-    }
-
-    fn page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
-        }
-    }
+    fn name(self) -> &'static str { "GitHub" }
+    fn api(self) -> String { format!("https://api.github.com/repos/{REPO}/releases") }
+    fn page(self) -> String { format!("https://github.com/{REPO}/releases") }
 }
 pub const ASSET_NAME: &str = "vodka-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const CURRENT_BUILD: &str = env!("VODKA_BUILD_ID");
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
@@ -123,6 +103,7 @@ struct GitHubAsset {
     size: u64,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SemVer {
     major: u64,
@@ -131,6 +112,7 @@ struct SemVer {
     pre: String,
 }
 
+#[cfg(test)]
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -150,6 +132,7 @@ impl Ord for SemVer {
 /// alphanumeric ones, alphanumeric identifiers compare in ASCII order, and
 /// when one list is a prefix of the other the shorter list sorts first
 /// (`alpha < alpha.1`).
+#[cfg(test)]
 fn compare_prerelease(a: &str, b: &str) -> Ordering {
     let mut left = a.split('.');
     let mut right = b.split('.');
@@ -168,6 +151,7 @@ fn compare_prerelease(a: &str, b: &str) -> Ordering {
     }
 }
 
+#[cfg(test)]
 fn compare_identifier(a: &str, b: &str) -> Ordering {
     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     match (numeric(a), numeric(b)) {
@@ -189,12 +173,14 @@ fn compare_identifier(a: &str, b: &str) -> Ordering {
     }
 }
 
+#[cfg(test)]
 impl PartialOrd for SemVer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
+#[cfg(test)]
 fn parse_semver(raw: &str) -> Option<SemVer> {
     let trimmed = raw.trim();
     let stripped = trimmed
@@ -222,6 +208,7 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
     })
 }
 
+#[cfg(test)]
 pub fn is_newer(current: &str, latest: &str) -> bool {
     match (parse_semver(current), parse_semver(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
@@ -253,37 +240,28 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
 }
 
 fn allowed_update_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    matches!(
-        host,
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "uploads.github.com"
-            | "git.gtahub.st"
-    )
-}
-
-fn http_client(_timeout: Duration) -> Result<Client> {
-    // Optimized test builds are distributed through Actions artifacts.
-    bail!("In-app updates are disabled for VODKA Optimized test builds")
-}
-
-#[test]
-fn optimized_update_scenarios_all_stop_before_network_access() {
-    assert!(http_client(Duration::from_secs(1)).is_err());
-    for error in [
-        check().unwrap_err(),
-        previous_releases().unwrap_err(),
-        release_to_install(None).unwrap_err(),
-        release_to_install(Some("v0.6.2")).unwrap_err(),
-    ] {
-        assert!(format!("{error:#}").contains("In-app updates are disabled"));
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some_and(|port| port != 443) { return false; }
+    match url.host_str() {
+        Some("api.github.com") => url.path().starts_with(&format!("/repos/{REPO}/releases")),
+        Some("github.com") => url.path().starts_with(&format!("/{REPO}/releases/")),
+        Some("objects.githubusercontent.com" | "release-assets.githubusercontent.com") => true,
+        _ => false,
     }
+}
+
+fn http_client(timeout: Duration) -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent("VODKA-Optimized-Updater")
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 8 || !allowed_update_url(attempt.url().as_str()) {
+                attempt.error("Untrusted update redirect")
+            } else { attempt.follow() }
+        }))
+        .build()?)
 }
 
 #[cfg(test)]
@@ -304,18 +282,9 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
+/// The latest stable build published by this fork.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
-    }
-}
-
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
+    history::release(Source::GitHub, None)
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -483,7 +452,8 @@ fn update_shader_name(name: &str) -> bool {
 }
 
 /// Relative path allowed to be extracted from a VODKA release archive.
-/// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
+/// Never touches user data, cache, mods, launcher-config.json or game files.
+/// The bundled Agility SDK is the only runtime directory allowed.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
@@ -516,6 +486,9 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
         ("licenses", Some(file)) if iter.next().is_none() && matches!(
             file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
+        ) => Some(clean),
+        ("D3D12", Some(file)) if iter.next().is_none() && matches!(
+            file.as_os_str().to_str()?, "D3D12Core.dll" | "LICENSE.txt" | "LICENSE-CODE.txt"
         ) => Some(clean),
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
@@ -747,6 +720,30 @@ impl UpdateTarget<'_> {
     }
 }
 
+// Never self-update a runner in a separate installation (including original VODKA).
+// A shipped Optimized launcher and its adjacent runner carry the same build stamp.
+fn ensure_owned_install(current: &Path, selected: &Path, root: &Path) -> Result<()> {
+    let parent = current.parent().context("Missing launcher directory")?.canonicalize()?;
+    ensure!(parent == root, "Updates require the Optimized runner beside this launcher");
+    let core = parent.join("vodka.exe");
+    if !selected.as_os_str().is_empty() {
+        ensure!(selected.canonicalize()? == core.canonicalize()?,
+            "Updates require the Optimized runner beside this launcher");
+    }
+    for path in [current, core.as_path()] {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(meta.is_file() && !meta.is_symlink(), "Refusing a linked update executable");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(meta.file_attributes() & 0x400 == 0, "Refusing a reparse-point executable");
+        }
+        ensure!(installed_build_id(path).as_deref() == Some(CURRENT_BUILD),
+            "Launcher and runner must be the matching Optimized build. Extract the complete archive manually.");
+    }
+    Ok(())
+}
+
 fn release_to_install(version: Option<&str>) -> Result<UpdateInfo> {
     match version {
         Some(tag) => history::rollback(tag),
@@ -756,7 +753,7 @@ fn release_to_install(version: Option<&str>) -> Result<UpdateInfo> {
 
 /// Resolve the selected tag again. Only the official release hosts determine what to install.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let mut info = release_to_install(version)?;
+    let info = release_to_install(version)?;
     if version.is_none() && !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }
@@ -769,35 +766,18 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         rollback: version.is_some(),
     };
     let install_dir = target.root()?;
+    ensure_owned_install(&current_exe, core_exe, &install_dir)?;
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let shaders = shader_inventory(temp.reopen()?)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
-    };
-    let (package, shaders) = match download(&info) {
-        Ok(package) => package,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            info = mirror;
-            package
-        }
-        Err(error) => return Err(error),
-    };
+    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
+    let shaders = shader_inventory(temp.reopen()?)?;
+    let archive = temp.reopen().context("Reopening downloaded update archive")?;
+    // Both forward and rollback packages must match the exact published build ID.
+    let tag = format!("optimized-{}", info.latest_version);
+    let package = install::unpack(archive, Some(&tag))?;
 
+    // A path or selected runtime may have changed during the download.
+    ensure_owned_install(&current_exe, core_exe, &install_dir)?;
     let transaction = begin_file_transaction()?;
     emit_progress(
         app,
@@ -1437,25 +1417,21 @@ mod tests {
 
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
-        assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
-        ));
-        assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
-        ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
-            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
-        ));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+        assert!(allowed_update_url("https://github.com/DanyRDS/vodka-optimized/releases/download/optimized-123456789abc-20261215000000/vodka-win64.zip"));
+        assert!(allowed_update_url("https://api.github.com/repos/DanyRDS/vodka-optimized/releases/latest"));
+        assert!(allowed_update_url("https://release-assets.githubusercontent.com/abc"));
+        assert!(!allowed_update_url("https://github.com/skuza-oss/vodka/releases/download/v0.7.3/vodka-win64.zip"));
+        assert!(!allowed_update_url("https://git.gtahub.st/attachments/file"));
+        assert!(!allowed_update_url("https://github.com.evil.example/DanyRDS/vodka-optimized/releases/"));
+        assert!(!allowed_update_url("http://github.com/DanyRDS/vodka-optimized/releases/latest"));
+        assert!(!allowed_update_url("https://user@github.com/DanyRDS/vodka-optimized/releases/latest"));
     }
 
     #[test]
-    fn upstream_release_sources_are_unavailable() {
-        for source in [Source::GitHub, Source::Mirror] {
-            let error = check_source(source).unwrap_err();
-            assert!(format!("{error:#}").contains("In-app updates are disabled"));
-        }
+    fn external_runtime_is_not_an_update_target() {
+        let launcher = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        assert!(ensure_owned_install(&launcher.path().join("vodka-launcher.exe"),
+            &external.path().join("vodka.exe"), external.path()).is_err());
     }
 }

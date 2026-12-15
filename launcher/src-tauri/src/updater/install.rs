@@ -96,6 +96,11 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             .as_deref()
             .context("Rollback requires a launcher")?;
         history::verify_pair(tag, &entries[0].1, launcher)?;
+        for required in ["D3D12/D3D12Core.dll", "D3D12/LICENSE.txt", "D3D12/LICENSE-CODE.txt"] {
+            let required = Path::new(required);
+            ensure!(entries.iter().any(|(path, data)| path == required && !data.is_empty()),
+                "Optimized package is missing {}", required.display());
+        }
     }
     Ok(Package {
         entries,
