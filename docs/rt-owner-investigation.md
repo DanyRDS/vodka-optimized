@@ -1,0 +1,7 @@
+# PR13: RT owner investigation and opt-in memory experiments
+
+Base PR11. No change to synchronization, image quality, residency caps or resource lifetime policy. Experiments default OFF: LARP_RT_LIVE_CACHE_SINGLE=1 retains only the latest valid snapshot, and takes precedence over cleanup; LARP_RT_SLAB_BEST_FIT=1 chooses smallest adequate existing free run, ties by slab ID and offset. Best fit may increase CPU cost; not guaranteed to save memory.
+
+LARP_RT_OWNER_TRACKING=1 (requires LARP_RT_MEMORY=1 and Standard/Advanced profiling) records metadata of lease identities in command-list bindings, attached Recordings, retired submissions/remakes/displaced generations. No GPU references added. Descriptor registry unique bytes sampled separately. Each category deduplicates by slab/offset within that snapshot; categories overlap and snapshots are not atomic. Retired fence tags sampled at retirement call, not exact queue tags. Tracking can be expensive (copies lease metadata on hot paths), off by default. Does not cover all host retire paths or exact exclusive physical memory. Do not use owner-tracking run to judge FPS. List owner metadata lasts with the attached owner. No forced release. No rollback of publish_builds: batch revalidation and ordering need separate audit.
+
+Suggested tests: first owner tracking ON with both experiments OFF (cleanup 0); then owner tracking OFF and one experiment at a time, same save/route. Keep disk cache. Compare RT memory, FPS, visuals and crashes. Full tests and portable build not yet verified.
