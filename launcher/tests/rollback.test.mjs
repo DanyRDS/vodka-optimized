@@ -11,8 +11,8 @@ const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate'
   'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(launcherScript("const laterKey = 'vodka.updateLater'\n" + handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:updater' })
-const releases = [{ latestVersion: '0.6.2', assetSize: 123 }, { latestVersion: '0.5.5' }]
+const script = new Script(launcherScript("const laterKey = 'vodka.optimized.updateLater'\n" + handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:updater' })
+const releases = [{ latestVersion: '222222222222-20261214100000', assetSize: 123 }, { latestVersion: '111111111111-20261214000000' }]
 const core = 'F:\\fixture\\vodka.exe'
 
 function fixture(renderMenu = false) {
@@ -90,9 +90,9 @@ test('closing before a deferred reply leaves a fresh picker untouched', async ()
   await late
   assert.equal(old.picker.options.length, 0)
   assert.equal(s.dialog, fresh)
-  assert.deepEqual(fresh.picker.options.map(o => o.value), ['', '0.6.2', '0.5.5'])
+  assert.deepEqual(fresh.picker.options.map(o => o.value), ['', '222222222222-20261214100000', '111111111111-20261214000000'])
   assert.equal(fresh.next.disabled, true)
-  fresh.picker.choose('0.5.5')
+  fresh.picker.choose('111111111111-20261214000000')
   fresh.next.click()
   fresh.cancel.click()
   fresh.next.click()
@@ -111,15 +111,15 @@ test('approval pins the selected tag across a concurrent latest check and waits 
   dialog.picker.choose('0.4.0')
   dialog.next.click()
   assert.equal(dialog.picker.parentElement.hidden, false)
-  dialog.picker.choose('0.5.5')
+  dialog.picker.choose('111111111111-20261214000000')
   dialog.next.click()
-  assert.match(dialog.title.textContent, /v0\.5\.5/)
+  assert.match(dialog.title.textContent, /v111111111111-20261214000000/)
   assert.equal(s.focus, dialog.cancel)
   dialog.next.click(2) // second half of double click is not confirmation
   assert.equal(dialog.open, true)
   s.requests[0].resolve({ updateAvailable: true, latestVersion: '0.7.0' })
   await latest
-  dialog.picker.value = '0.6.2'
+  dialog.picker.value = '222222222222-20261214100000'
   for (const [key, repeat, suppressed] of [['Enter', true, true], [' ', true, true], ['Enter', false, false], ['Escape', true, false]]) {
     let prevented = false
     dialog.onkeydown({ key, repeat, preventDefault() { prevented = true } })
@@ -135,7 +135,7 @@ test('approval pins the selected tag across a concurrent latest check and waits 
   assert.equal(s.requests.length, 3)
   const request = s.requests[2]
   assert.equal(request.command, 'install_update')
-  assert.equal(request.args.version, 'v0.5.5')
+  assert.equal(request.args.version, 'optimized-111111111111-20261214000000')
   assert.equal(request.args.larpExe, core)
   assert.equal(s.updateInfo.latestVersion, '0.7.0')
   request.reject('fixture install failed')
@@ -154,7 +154,7 @@ test('busy or unsaved state stops a previously opened rollback', async () => {
   for (const block of [{ starting: true }, { process: { active: true } }, { runtimeBusy: true },
     { async flushPendingWrites() { throw new Error('fixture save failure') } }]) {
     const s = fixture(), dialog = await open(s)
-    dialog.picker.choose('0.6.2')
+    dialog.picker.choose('222222222222-20261214100000')
     dialog.next.click()
     Object.assign(s, block)
     dialog.next.click()
@@ -223,7 +223,7 @@ test('rollback drains nested writes and ignores late path validation and stale p
   assert.equal(s.requests[0].command, 'check_path')
   const bindings = Promise.withResolvers()
   s.bindingsQueue = bindings.promise.then(() => { s.configQueue = pendingConfig.promise })
-  const install = s.installUpdate('v0.5.5')
+  const install = s.installUpdate('optimized-111111111111-20261214000000')
   assert.ok(s.regions.every(region => region.inert))
   bindings.resolve()
   await tick()
