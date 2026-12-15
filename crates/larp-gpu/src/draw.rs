@@ -30,6 +30,97 @@ use crate::tablefill::Described;
 
 mod water;
 
+// Sample direct dispatch recording without GPU waits or resource ownership.
+type DispatchKey = (bool, &'static str, std::sync::Arc<str>);
+#[derive(Default, Clone, Copy)]
+pub(crate) struct DispatchCpuStats {
+    pub(crate) count: u64,
+    pub(crate) total_ns: u64,
+    pub(crate) max_ns: u64,
+    pub(crate) failed: u64,
+}
+static DISPATCH_CPU: [std::sync::Mutex<std::collections::BTreeMap<DispatchKey, DispatchCpuStats>>; 16] =
+    [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; 16];
+static DISPATCH_LOST: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static DISPATCH_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn dispatch_cpu_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DISPATCH_CPU_PROFILE").as_deref() == Ok("1"))
+}
+struct DispatchCpu {
+    mesh: bool,
+    shard: usize,
+    shaders: std::sync::Arc<str>,
+    started: std::time::Instant,
+    previous: std::time::Instant,
+    success: bool,
+}
+impl DispatchCpu {
+    fn begin(mesh: bool) -> Option<Self> {
+        if !dispatch_cpu_enabled() || !crate::profile::advanced() ||
+            crate::profile::status() != Some("Recording") { return None; }
+        let seq = DISPATCH_SEQ.with(|seq| {
+            let n = seq.get().wrapping_add(1);
+            seq.set(n);
+            n
+        });
+        if seq % 16 != 0 { return None; }
+        let now = std::time::Instant::now();
+        Some(Self { mesh, shard: ((seq / 16) % 16) as usize, shaders: std::sync::Arc::from("unresolved"),
+            started: now, previous: now, success: false })
+    }
+    fn identify(&mut self, p: &HostPipeline) {
+        if let Some(shaders) = crate::profile::Label::pipeline(p).shaders { self.shaders = shaders; }
+    }
+    fn record(&self, phase: &'static str, ns: u64, failed: bool) {
+        let Ok(mut map) = DISPATCH_CPU[self.shard].try_lock() else {
+            DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let key = (self.mesh, phase, self.shaders.clone());
+        if map.len() >= 2048 && !map.contains_key(&key) {
+            DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let stat = map.entry(key).or_default();
+        stat.count += 1;
+        stat.total_ns = stat.total_ns.saturating_add(ns);
+        stat.max_ns = stat.max_ns.max(ns);
+        stat.failed += u64::from(failed);
+    }
+    fn phase(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.record(name, (now - self.previous).as_nanos().min(u64::MAX as u128) as u64, false);
+        self.previous = std::time::Instant::now();
+    }
+}
+impl Drop for DispatchCpu {
+    fn drop(&mut self) {
+        self.record("total", self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64, !self.success);
+    }
+}
+pub(crate) fn dispatch_cpu_snapshot() -> (bool, u64, Vec<(bool, &'static str, std::sync::Arc<str>, DispatchCpuStats)>) {
+    let mut merged = std::collections::BTreeMap::<DispatchKey, DispatchCpuStats>::new();
+    if dispatch_cpu_enabled() {
+        for shard in &DISPATCH_CPU {
+            if let Ok(map) = shard.try_lock() {
+                for (key, value) in map.iter() {
+                    let stat = merged.entry(key.clone()).or_default();
+                    stat.count += value.count;
+                    stat.total_ns = stat.total_ns.saturating_add(value.total_ns);
+                    stat.max_ns = stat.max_ns.max(value.max_ns);
+                    stat.failed += value.failed;
+                }
+            }
+        }
+    }
+    (dispatch_cpu_enabled(), DISPATCH_LOST.load(Ordering::Relaxed),
+        merged.into_iter().map(|((mesh, phase, shaders), stat)| (mesh, phase, shaders, stat)).collect())
+}
+
+
 /// A missing copy may have a defined fallback. A refused upload must
 /// instead drop the bind so the next draw can retry it.
 type Lookup<T> = Result<Option<T>, UploadUnavailable>;
@@ -6575,6 +6666,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        let mut cpu = DispatchCpu::begin(false);
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6608,6 +6700,7 @@ impl State {
             }
             return;
         };
+        if let Some(cpu) = &mut cpu { cpu.identify(p); cpu.phase("resolve"); }
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
@@ -6618,6 +6711,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if let Some(cpu) = &mut cpu { cpu.phase("bind"); }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -6645,6 +6739,7 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        if let Some(cpu) = &mut cpu { cpu.phase("prepare_command"); }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -6669,6 +6764,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if let Some(cpu) = &mut cpu { cpu.phase("record_command"); cpu.success = true; }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7452,6 +7548,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        let mut cpu = DispatchCpu::begin(true);
         self.rect_indirect_cache = None;
         if self.masked_out() {
             return;
@@ -7467,7 +7564,17 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, true).is_some();
+        let ran = if let Some(cpu) = &mut cpu {
+            if let Some(p) = Self::direct_pipeline(self.pipeline as This, true) {
+                cpu.identify(p);
+                cpu.phase("resolve");
+                let ran = self.prepare_with(list, p, false,
+                    #[cfg(feature = "diagnostics")]
+                    PrepPath::Direct);
+                cpu.phase("prepare_mesh");
+                ran
+            } else { false }
+        } else { self.prepare_for(list, true).is_some() };
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7482,6 +7589,7 @@ impl State {
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
+            if let Some(cpu) = &mut cpu { cpu.phase("prepare_command"); }
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -7492,6 +7600,7 @@ impl State {
             inc_drawn();
         }
         self.queried(list, ran);
+        if let Some(cpu) = &mut cpu { cpu.phase("record_command"); cpu.success = ran; }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
