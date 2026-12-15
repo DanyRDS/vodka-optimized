@@ -516,7 +516,10 @@ static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 /// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse; the
 /// reserved pool's lock, `crate::sparse`, is taken after this one, never before).
 fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
-    POOL.lock().unwrap_or_else(|e| e.into_inner())
+    let start = lock_start();
+    let guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    lock_end(1, start);
+    guard
 }
 
 /// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
@@ -1631,12 +1634,18 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
-    MAP.write().unwrap_or_else(|e| e.into_inner())
+    let start = lock_start();
+    let guard = MAP.write().unwrap_or_else(|e| e.into_inner());
+    lock_end(2, start);
+    guard
 }
 
 #[inline]
 fn map_read() -> std::sync::RwLockReadGuard<'static, Option<Structures>> {
-    MAP.read().unwrap_or_else(|e| e.into_inner())
+    let start = lock_start();
+    let guard = MAP.read().unwrap_or_else(|e| e.into_inner());
+    lock_end(3, start);
+    guard
 }
 
 /// Changes of what a top level's instance pass reads of the bottom levels in [`MAP`] (their
@@ -1724,10 +1733,19 @@ fn discard(at: u64) {
 struct Recordings {
     writes: Vec<(u64, Arc<Generation>)>,
     prior: Vec<Arc<Generation>>,
+    prior_seen: crate::host::FastSet<u64>,
     submitted: std::sync::atomic::AtomicBool,
 }
 
 impl Recordings {
+    fn keep_prior(&mut self, g: &Arc<Generation>) {
+        if !recording_dedup() || self.prior_seen.insert(g.build) {
+            self.prior.push(g.clone());
+        } else {
+            PRIOR_DUPLICATES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) {
         let old = m.get(&at);
         let changed = old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
@@ -1738,7 +1756,7 @@ impl Recordings {
                 || s.lease.as_ref().map(Arc::as_ptr) != data.lease.as_ref().map(Arc::as_ptr)
         });
         if let Some(s) = old {
-            self.prior.extend(s.readers().cloned());
+            for g in s.readers() { self.keep_prior(g); }
         }
         let g = m.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
         self.writes.push((at, g));
@@ -1749,7 +1767,15 @@ impl Recordings {
         with(&ENDED, |e| e.remove(&at));
     }
 
-    fn attach(self, list: &HostList) {
+    fn attach(mut self, list: &HostList) {
+        if recording_dedup() {
+            // Writes are already retained for the entire replayable recording.
+            let written: crate::host::FastSet<u64> = self.writes.iter().map(|(_, g)| g.build).collect();
+            let before = self.prior.len();
+            self.prior.retain(|g| !written.contains(&g.build));
+            PRIOR_DUPLICATES.fetch_add((before - self.prior.len()) as u64, Ordering::Relaxed);
+            self.prior_seen = Default::default();
+        }
         let note = owner_note("recordings", list.id(), None, self.writes.iter().map(|(_, g)| g).chain(self.prior.iter()));
         list.defer_host(move || { let _ = &note; self.submit(); });
     }
@@ -2088,6 +2114,25 @@ pub(crate) fn trim_idle_cache() {
     };
     IDLE_EVICTED.fetch_add(old.len() as u64, Ordering::Relaxed);
     drop(old);
+}
+
+fn recording_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_RECORDING_DEDUP").as_deref() == Ok("1"))
+}
+static PRIOR_DUPLICATES: AtomicU64 = AtomicU64::new(0);
+
+fn slab_size_classes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_SLAB_SIZE_CLASSES").as_deref() == Ok("1"))
+}
+
+// Smaller backing allocations for small structures. No changes to live addresses.
+fn slab_capacity(len: u64, classes: bool) -> u64 {
+    if len > SLAB_OWN { len }
+    else if classes && len <= 64 * 1024 { 1 << 20 }
+    else if classes && len <= 256 * 1024 { 2 << 20 }
+    else { SLAB }
 }
 
 fn slab_dense_fit() -> bool {
@@ -2565,7 +2610,10 @@ static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0,
     allocated_bytes_total: 0, released_bytes_total: 0 });
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
-    SLABS.lock().unwrap_or_else(|e| e.into_inner())
+    let start = lock_start();
+    let guard = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    lock_end(0, start);
+    guard
 }
 
 /// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it.
@@ -2628,7 +2676,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+                let whole = slab_capacity(len, slab_size_classes());
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -2682,6 +2730,27 @@ impl Drop for Lease {
     }
 }
 
+// Opt-in acquisition latency counters. Includes lock overhead and scheduling,
+// not just contention; no extra lock and no allocation on the hot path.
+fn lock_profiling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| profile_memory_enabled() && std::env::var("LARP_RT_LOCK_PROFILE").as_deref() == Ok("1"))
+}
+static LOCK_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LOCK_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LOCK_MAX: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+fn lock_start() -> Option<std::time::Instant> {
+    lock_profiling().then(std::time::Instant::now)
+}
+fn lock_end(index: usize, start: Option<std::time::Instant>) {
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        LOCK_COUNT[index].fetch_add(1, Ordering::Relaxed);
+        LOCK_NS[index].fetch_add(ns, Ordering::Relaxed);
+        LOCK_MAX[index].fetch_max(ns, Ordering::Relaxed);
+    }
+}
+
 /// Enabled for profiling by default; 0 disables deep snapshots and lease tracking.
 pub(crate) fn profile_memory_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2693,7 +2762,24 @@ pub(crate) fn profile_memory_enabled() -> bool {
 /// on a hot rendering lock. Missing metrics are omitted, not reported as zero.
 /// Sizes overlap (logical structures, leases and physical backing), not additive.
 pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
-    let mut out = Vec::with_capacity(96);
+    let mut out = Vec::with_capacity(128);
+    out.extend([("recording_dedup_enabled", u64::from(recording_dedup()), "bool"),
+        ("recording_duplicate_refs_skipped", PRIOR_DUPLICATES.load(Ordering::Relaxed), "count"),
+        ("slab_size_classes_enabled", u64::from(slab_size_classes()), "bool"),
+        ("rt_lock_profile_enabled", u64::from(lock_profiling()), "bool")]);
+    if lock_profiling() {
+        for (i, (count, total, max)) in [
+            ("slabs_lock_count", "slabs_lock_total_ns", "slabs_lock_max_ns"),
+            ("pool_lock_count", "pool_lock_total_ns", "pool_lock_max_ns"),
+            ("map_write_lock_count", "map_write_lock_total_ns", "map_write_lock_max_ns"),
+            ("map_read_lock_count", "map_read_lock_total_ns", "map_read_lock_max_ns"),
+            ("heap_slots_lock_count", "heap_slots_lock_total_ns", "heap_slots_lock_max_ns"),
+        ].into_iter().enumerate() {
+            out.extend([(count, LOCK_COUNT[i].load(Ordering::Relaxed), "count"),
+                (total, LOCK_NS[i].load(Ordering::Relaxed), "ns"),
+                (max, LOCK_MAX[i].load(Ordering::Relaxed), "ns")]);
+        }
+    }
     out.push(("live_cache_cleanup_enabled", u64::from(live_cache_cleanup()), "bool"));
     out.extend([("idle_reclaim_enabled", u64::from(idle_reclaim()), "bool"),
         ("idle_cache_evicted_total", IDLE_EVICTED.load(Ordering::Relaxed), "count"),
@@ -3216,7 +3302,10 @@ unsafe impl Send for Slots {}
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
-    HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+    let start = lock_start();
+    let guard = HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    lock_end(4, start);
+    guard
 }
 
 /// Changes of [`HEAP_SLOTS`]: bumped under its lock by every taker that may
@@ -4026,7 +4115,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            recording.prior.push(from.clone());
+            recording.keep_prior(&from);
             recording.put(m, dest, access.list, Structure {
                 resource: resource.clone(),
                 gpu,
@@ -8375,6 +8464,16 @@ mod cpu_overhaul_tests {
         assert_eq!(c.get(5, 1).as_deref(), Some(&30));
         assert_eq!(c.put_with_policy(5, Some(3), Arc::new(40), true).len(), 1);
         assert_eq!(c.get(5, 3).as_deref(), Some(&30));
+    }
+
+    #[test]
+    fn slab_size_classes_preserve_large_allocations() {
+        use super::slab_capacity;
+        assert_eq!(slab_capacity(256, false), 4 << 20);
+        assert_eq!(slab_capacity(64 << 10, true), 1 << 20);
+        assert_eq!(slab_capacity(256 << 10, true), 2 << 20);
+        assert_eq!(slab_capacity(1 << 20, true), 4 << 20);
+        assert_eq!(slab_capacity(3 << 20, true), 3 << 20);
     }
 
     #[test]
