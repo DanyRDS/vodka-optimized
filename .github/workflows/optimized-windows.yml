@@ -9,6 +9,8 @@ on:
         default: false
   pull_request:
     types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -19,9 +21,11 @@ concurrency:
 
 jobs:
   portable:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-2025
     timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact }}
     defaults:
       run:
         shell: powershell
@@ -133,3 +137,47 @@ jobs:
             dist/BUILD-INFO.json
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    # PR/diagnostic builds never publish. Only the verified package built from main.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.profiler_tools
+    needs: portable
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.portable.outputs.artifact }}
+          path: release
+      - name: Publish immutable Optimized build tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd release
+          # Do not publish a stale build if main moved while compiling.
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          python - <<'PY'
+          import json, os, re, hashlib, pathlib
+          meta = json.loads(pathlib.Path("BUILD-INFO.json").read_text(encoding="utf-8-sig"))
+          sha = os.environ["GITHUB_SHA"]
+          assert meta["commitSha"] == sha and meta["headSha"] == sha
+          assert meta["profilerTools"] is False
+          assert re.fullmatch(re.escape(sha[:12]) + r"-[0-9]{14}", meta["buildId"])
+          digest = hashlib.sha256(pathlib.Path("vodka-win64.zip").read_bytes()).hexdigest()
+          assert pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8-sig").strip() == digest + "  vodka-win64.zip"
+          pathlib.Path("release-tag.txt").write_text("optimized-" + meta["buildId"], encoding="ascii")
+          PY
+          tag="$(cat release-tag.txt)"
+          # Never overwrite existing assets or move a release tag.
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists: $tag"
+            exit 0
+          fi
+          gh release create "$tag" vodka-win64.zip SHA256SUMS.txt BUILD-INFO.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "VODKA Optimized $tag" \
+            --notes "Verified portable Windows build of main commit $GITHUB_SHA. Update keeps Optimized settings, saves and cache."

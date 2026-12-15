@@ -10,7 +10,7 @@ import { esc } from './ui'
 import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 
-const laterKey = 'vodka.updateLater'
+const laterKey = 'vodka.optimized.updateLater'
 
 function dismissUpdate(): void {
   const version = state.updateInfo?.latestVersion
@@ -35,7 +35,7 @@ function updateMenu(): string {
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
       aria-label="${tx('VODKA version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
-      <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
+      <p>${tx('Installed v{0}', state.boot.appVersion)} · ${esc(state.boot.buildId ?? '')}</p>
       ${state.boot.platform?.updateMode === 'manual' ? `
       <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
       <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
@@ -270,7 +270,7 @@ async function showPreviousVersions(): Promise<void> {
         // A double-click on Roll back must not approve the replacement.
         if (!dialog.open || event.detail > 1) return
         dialog.close()
-        void installUpdate('v' + version)
+        void installUpdate('optimized-' + version)
       }
     }
   } catch {
