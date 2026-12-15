@@ -9,14 +9,18 @@ static LARP_HEAP_GROW_ONE: OnceLock<bool> = OnceLock::new();
 static LARP_ASYNC_RESIDENT: OnceLock<bool> = OnceLock::new();
 static LARP_UPLOAD_ARENA_AHEAD: OnceLock<bool> = OnceLock::new();
 static LARP_UPLOAD_HEAP_RETAIN: OnceLock<bool> = OnceLock::new();
+static LARP_SHADOW_PRESSURE_TRIM: OnceLock<bool> = OnceLock::new();
+static LARP_PLACE_ZERO_ROOM_SKIP: OnceLock<bool> = OnceLock::new();
 
-pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 5] {
+pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 7] {
     [
         ("LARP_UPLOAD_ARENA_SHARED", LARP_UPLOAD_ARENA_SHARED.get().copied()),
         ("LARP_HEAP_GROW_ONE", LARP_HEAP_GROW_ONE.get().copied()),
         ("LARP_ASYNC_RESIDENT", LARP_ASYNC_RESIDENT.get().copied()),
         ("LARP_UPLOAD_ARENA_AHEAD", LARP_UPLOAD_ARENA_AHEAD.get().copied()),
         ("LARP_UPLOAD_HEAP_RETAIN", LARP_UPLOAD_HEAP_RETAIN.get().copied()),
+        ("LARP_SHADOW_PRESSURE_TRIM", LARP_SHADOW_PRESSURE_TRIM.get().copied()),
+        ("LARP_PLACE_ZERO_ROOM_SKIP", LARP_PLACE_ZERO_ROOM_SKIP.get().copied()),
     ]
 }
 
@@ -80,6 +84,17 @@ pub(crate) fn upload_arena_ahead() -> bool {
 #[inline]
 pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&LARP_UPLOAD_HEAP_RETAIN, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
+}
+
+/// Reclaim only already-idle, unreferenced local shadow windows sooner
+/// when the card is substantially over its memory budget.
+pub(crate) fn shadow_pressure_trim() -> bool {
+    env_bool(&LARP_SHADOW_PRESSURE_TRIM, "LARP_SHADOW_PRESSURE_TRIM", "pressure-aware idle shadow retention")
+}
+
+/// Avoid scanning promotion candidates when the placement budget is zero.
+pub(crate) fn place_zero_room_skip() -> bool {
+    env_bool(&LARP_PLACE_ZERO_ROOM_SKIP, "LARP_PLACE_ZERO_ROOM_SKIP", "skip shadow promotion scans without placement room")
 }
 
 #[cfg(test)]

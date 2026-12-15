@@ -2049,17 +2049,30 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    // The ordinary once-per-second sweep already owns the submission lock.
+    // Sample before taking any window locks, and keep the RAM-dependent
+    // policy unchanged if the budget is unknown or pressure is small.
+    let pressure = crate::perf_flags::shadow_pressure_trim()
+        && crate::urban_policy::severe_shadow_pressure(crate::cardmem::figures().map(|f| (f.budget, f.used)));
+    let timeout = |s: &Shadow, normal_ms| {
+        crate::urban_policy::pressure_shadow_idle_ms(
+            normal_ms,
+            pressure,
+            s.carded() || s.mapped,
+            s.has_pending.load(Ordering::Acquire),
+        )
+    };
     let_go_idle_with(
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
         |s, idle_ms| {
             // A window of memory the GPU owns holds its bytes alone: kept.
-            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), timeout(s, idle_ms), IDLE_FRAMES)
         },
         |s, idle_ms| {
             !s.owned
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), timeout(s, idle_ms), IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {

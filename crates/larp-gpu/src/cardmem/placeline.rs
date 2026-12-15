@@ -87,6 +87,17 @@ pub(crate) fn mover() {
         return;
     }
 
+    // Preserve detailed diagnostic counts when explicitly requested.
+    #[cfg(feature = "diagnostics")]
+    let detailed = pressure_log::window().is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let detailed = false;
+    if !detailed && crate::perf_flags::place_zero_room_skip()
+        && crate::urban_policy::skip_no_room(frame, super::placement_room(), &SPILLS)
+    {
+        return;
+    }
+
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
