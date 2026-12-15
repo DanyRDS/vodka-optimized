@@ -217,6 +217,18 @@ impl Session {
         hotspots.flush()?;
         signatures.flush()?;
 
+        let (enabled, lost, mut dispatches) = crate::draw::dispatch_cpu_snapshot();
+        let mut dispatch_cpu = output("dispatch-cpu.csv")?;
+        writeln!(dispatch_cpu, "kind,phase,shaders,sampled_calls,total_ns,max_ns,failed_calls,enabled,lost_updates")?;
+        dispatches.sort_by(|a, b| b.3.total_ns.cmp(&a.3.total_ns));
+        if dispatches.is_empty() {
+            writeln!(dispatch_cpu, ",,,0,0,0,0,{},{}", u8::from(enabled), lost)?;
+        }
+        for (mesh, phase, shaders, stat) in dispatches {
+            writeln!(dispatch_cpu, "{},{},{},{},{},{},{},{},{}", if mesh { "mesh" } else { "compute" },
+                phase, csv(&shaders), stat.count, stat.total_ns, stat.max_ns, stat.failed, u8::from(enabled), lost)?;
+        }
+        dispatch_cpu.flush()?;
         let mut cpu = output("cpu-timing.csv")?;
         let mut memory = output("memory.csv")?;
         let mut rt_memory = output("rt-memory.csv")?;
