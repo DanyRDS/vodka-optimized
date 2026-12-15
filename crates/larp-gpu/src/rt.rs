@@ -450,6 +450,10 @@ struct Pool {
     triangles: u64,
     arrays: u64,
     array_bytes: u64,
+    allocated_total: u64,
+    released_total: u64,
+    allocated_bytes: u64,
+    released_bytes: u64,
 }
 
 impl Pool {
@@ -465,6 +469,10 @@ impl Pool {
             triangles: 0,
             arrays: 0,
             array_bytes: 0,
+            allocated_total: 0,
+            released_total: 0,
+            allocated_bytes: 0,
+            released_bytes: 0,
         }
     }
 
@@ -472,6 +480,8 @@ impl Pool {
     fn take(&mut self, len: u64, triangles: u64, array: bool) -> Option<Range> {
         let at = self.free.take(len)?;
         self.used += len;
+        self.allocated_total += 1;
+        self.allocated_bytes += len;
         self.most = self.most.max(self.used);
         if array {
             self.arrays += 1;
@@ -488,6 +498,8 @@ impl Pool {
     fn give(&mut self, r: &Range) {
         self.free.give(r.at, r.len);
         self.used -= r.len;
+        self.released_total += 1;
+        self.released_bytes += r.len;
         if r.array {
             self.arrays -= 1;
             self.array_bytes -= r.len;
@@ -1952,6 +1964,17 @@ impl<T> LiveCache<T> {
         Self { at: 0, shared: None, scoped: [const { None }; LIVE_SCOPED], next: 0 }
     }
 
+    // Only remove cache-owned references from epochs that get() can no longer use.
+    fn evict_stale(&mut self, current: u64) -> Vec<Arc<T>> {
+        if current <= self.at { return Vec::new(); }
+        self.at = current;
+        self.next = 0;
+        let mut old = Vec::new();
+        old.extend(self.shared.take());
+        old.extend(self.scoped.iter_mut().filter_map(|e| e.take().map(|(_, l)| l)));
+        old
+    }
+
     /// The entry made at `at` that `list` may use.
     fn get(&self, at: u64, list: u64) -> Option<Arc<T>> {
         if self.at != at {
@@ -2047,6 +2070,30 @@ fn live_cache_cleanup() -> bool {
 
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+
+fn idle_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_IDLE_RECLAIM").as_deref() == Ok("1"))
+}
+
+static IDLE_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+// Called by the host's existing once-per-second sweep, before submission.
+// Never acquire MAP here or wait for a recorder; release Arcs outside LIVE.
+pub(crate) fn trim_idle_cache() {
+    if !idle_reclaim() { return; }
+    let old = {
+        let Ok(mut cache) = LIVE.try_write() else { return };
+        cache.evict_stale(BOTTOMS.load(Ordering::Acquire))
+    };
+    IDLE_EVICTED.fetch_add(old.len() as u64, Ordering::Relaxed);
+    drop(old);
+}
+
+fn slab_dense_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_SLAB_DENSE_FIT").as_deref() == Ok("1"))
+}
 
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
@@ -2551,6 +2598,19 @@ impl Lease {
         let mut s = slabs();
         let found = if len > SLAB_OWN {
             None
+        } else if slab_dense_fit() {
+            // Prefer already dense slabs to avoid repopulating nearly empty slabs.
+            // No movement of live GPU addresses; fall back to allocating if none fit.
+            let choice = s.by_id.iter().filter_map(|(&id, b)| {
+                let (&at, &free) = b.free.0.iter().find(|(_, free)| **free >= len)?;
+                Some((std::cmp::Reverse(b.used.saturating_mul(1000) / b.len.max(1)), id, at, free))
+            }).min();
+            choice.and_then(|(_, id, at, free)| {
+                let b = s.by_id.get_mut(&id)?;
+                b.free.0.remove(&at);
+                if free > len { b.free.0.insert(at + len, free - len); }
+                Some((id, at))
+            })
         } else if slab_best_fit() {
             // Smallest adequate free range across existing slabs; tie by oldest slab and offset.
             let choice = s.by_id.iter().flat_map(|(&id, b)| b.free.0.iter().filter_map(move |(&at, &free)| {
@@ -2635,6 +2695,9 @@ pub(crate) fn profile_memory_enabled() -> bool {
 pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
     let mut out = Vec::with_capacity(96);
     out.push(("live_cache_cleanup_enabled", u64::from(live_cache_cleanup()), "bool"));
+    out.extend([("idle_reclaim_enabled", u64::from(idle_reclaim()), "bool"),
+        ("idle_cache_evicted_total", IDLE_EVICTED.load(Ordering::Relaxed), "count"),
+        ("slab_dense_fit_enabled", u64::from(slab_dense_fit()), "bool")]);
     out.extend([("live_cache_single_enabled", u64::from(live_cache_single()), "bool"),
         ("slab_best_fit_enabled", u64::from(slab_best_fit()), "bool"),
         ("owner_tracking_enabled", u64::from(owner_tracking()), "bool")]);
@@ -2752,7 +2815,11 @@ pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
     if let Ok(p) = POOL.try_lock() {
         if let Some(p) = p.as_ref() {
             out.extend([("position_pool_capacity", p.size, "bytes"), ("position_pool_used", p.used, "bytes"),
-                ("position_copy_bytes", p.copy_bytes, "bytes"), ("instance_array_bytes", p.array_bytes, "bytes")]);
+                ("position_copy_bytes", p.copy_bytes, "bytes"), ("instance_array_bytes", p.array_bytes, "bytes"),
+                ("position_allocated_total", p.allocated_total, "count"), ("position_released_total", p.released_total, "count"),
+                ("position_allocated_bytes_total", p.allocated_bytes, "bytes"), ("position_released_bytes_total", p.released_bytes, "bytes"),
+                ("position_free_runs", p.free.0.len() as u64, "count"),
+                ("position_largest_free_range", p.free.0.values().copied().max().unwrap_or(0), "bytes")]);
         }
     }
     if let Ok(b) = BLOCKS.try_lock() {
@@ -8308,6 +8375,24 @@ mod cpu_overhaul_tests {
         assert_eq!(c.get(5, 1).as_deref(), Some(&30));
         assert_eq!(c.put_with_policy(5, Some(3), Arc::new(40), true).len(), 1);
         assert_eq!(c.get(5, 3).as_deref(), Some(&30));
+    }
+
+    #[test]
+    fn stale_cache_eviction_preserves_current_and_external_owners() {
+        let mut c = LiveCache::<u32>::new();
+        let recording = Arc::new(10);
+        c.put_with_policy(5, Some(1), recording.clone(), false);
+        c.put_with_policy(5, None, Arc::new(20), false);
+        assert!(c.evict_stale(4).is_empty());
+        assert!(c.evict_stale(5).is_empty());
+        let old = c.evict_stale(6);
+        assert_eq!(old.len(), 2);
+        drop(old);
+        assert_eq!(Arc::strong_count(&recording), 1);
+        assert!(c.get(5, 1).is_none());
+        assert!(c.get(6, 1).is_none());
+        c.put_with_policy(6, None, Arc::new(30), false);
+        assert_eq!(c.get(6, 1).as_deref(), Some(&30));
     }
 
     #[test]
