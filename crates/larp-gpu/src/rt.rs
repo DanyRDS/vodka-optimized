@@ -1975,8 +1975,20 @@ impl<T> LiveCache<T> {
             self.next = 0;
         }
         match scope {
-            None => old.extend(self.shared.replace(live)),
+            None => {
+                old.extend(self.shared.replace(live));
+                // get() always returns shared first for this epoch. Scoped entries
+                // are unreachable until the next epoch, which clears them anyway.
+                // Return only cache-owned Arcs; recordings and generations retain
+                // their own owners, and the caller drops these outside LIVE.
+                old.extend(self.scoped.iter_mut().filter_map(|e| e.take().map(|(_, l)| l)));
+                self.next = 0;
+            }
             Some(list) => {
+                if self.shared.is_some() {
+                    old.push(live);
+                    return old;
+                }
                 let i = self.scoped.iter().position(|e| e.as_ref().is_some_and(|(id, _)| *id == list))
                     .or_else(|| self.scoped.iter().position(Option::is_none))
                     .unwrap_or_else(|| {
@@ -2487,6 +2499,65 @@ impl Drop for Lease {
             crate::host::retire(b.resource);
         }
     }
+}
+
+/// Best-effort profiler snapshot; take at most one lock at a time, never wait
+/// on a hot rendering lock. Missing metrics are omitted, not reported as zero.
+/// Sizes overlap (logical structures, leases and physical backing), not additive.
+pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
+    let mut out = Vec::with_capacity(40);
+    if let Ok(map) = MAP.try_read() {
+        let (mut blas, mut tlas, mut blas_bytes, mut tlas_bytes, mut pending) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        if let Some(map) = map.as_ref() {
+            for s in map.values() {
+                pending += s.pending.len() as u64;
+                if s.top { tlas += 1; tlas_bytes += s.size; }
+                else { blas += 1; blas_bytes += s.size; }
+            }
+        }
+        out.extend([("blas_count", blas, "count"), ("tlas_count", tlas, "count"),
+            ("blas_logical_bytes", blas_bytes, "bytes"), ("tlas_logical_bytes", tlas_bytes, "bytes"),
+            ("pending_generations", pending, "count")]);
+    }
+    if let Ok(s) = SLABS.try_lock() {
+        let capacity: u64 = s.by_id.values().map(|b| b.len).sum();
+        out.extend([("prebuilt_leases", s.leases, "count"), ("prebuilt_leased_bytes", s.leased, "bytes"),
+            ("prebuilt_slab_bytes", capacity, "bytes"), ("prebuilt_slab_free_bytes", capacity.saturating_sub(s.leased), "bytes")]);
+    }
+    if let Ok(p) = POOL.try_lock() {
+        if let Some(p) = p.as_ref() {
+            out.extend([("position_pool_capacity", p.size, "bytes"), ("position_pool_used", p.used, "bytes"),
+                ("position_copy_bytes", p.copy_bytes, "bytes"), ("instance_array_bytes", p.array_bytes, "bytes")]);
+        }
+    }
+    if let Ok(b) = BLOCKS.try_lock() {
+        let (mut reserved, mut whole) = (0u64, 0u64);
+        for block in b.by_gpu.values() {
+            if block.sparse.is_some() { reserved += block.width; } else { whole += block.width; }
+        }
+        out.extend([("title_block_reserved", reserved, "bytes"), ("title_block_whole", whole, "bytes")]);
+    }
+    if let Ok(c) = LIVE.try_read() {
+        let mut lease_refs = 0u64;
+        let mut span_refs = 0u64;
+        let mut range_refs = 0u64;
+        for live in c.shared.iter().chain(c.scoped.iter().flatten().map(|(_, l)| l)) {
+            lease_refs += live.holds.leases.len() as u64;
+            span_refs += live.holds.spans.len() as u64;
+            range_refs += live.ranges.len() as u64;
+        }
+        out.extend([("live_shared_entries", u64::from(c.shared.is_some()), "count"),
+            ("live_scoped_entries", c.scoped.iter().flatten().count() as u64, "count"),
+            ("live_lease_refs", lease_refs, "count"), ("live_span_refs", span_refs, "count"),
+            ("live_range_refs", range_refs, "count")]);
+    }
+    if let Ok(c) = LIVE_SLAB.try_lock() {
+        if let Some(c) = c.as_ref() {
+            out.extend([("live_current_slab_capacity", c.slab.cap, "bytes"), ("live_current_slab_cursor", c.used, "bytes")]);
+        }
+    }
+    out.push(("rehydrate_scratch_peak_per_call", SCRATCH_MOST.load(Ordering::Relaxed), "bytes"));
+    out
 }
 
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
@@ -7992,6 +8063,23 @@ mod cpu_overhaul_tests {
         assert!(c.put(5, Some(1), stale).is_empty());
         assert!(c.get(5, 1).is_none());
         assert_eq!(c.get(6, 1).as_deref(), Some(&60));
+    }
+
+    #[test]
+    fn live_cache_shared_releases_only_unreachable_cache_owners() {
+        let mut c = LiveCache::<u32>::new();
+        let recording = Arc::new(10);
+        c.put(5, Some(1), recording.clone());
+        c.put(5, Some(2), Arc::new(20));
+        let retired = c.put(5, None, Arc::new(30));
+        assert_eq!(retired.len(), 2);
+        assert_eq!(c.scoped.iter().flatten().count(), 0);
+        drop(retired);
+        assert_eq!(Arc::strong_count(&recording), 1);
+        assert_eq!(*recording, 10);
+        assert_eq!(c.get(5, 1).as_deref(), Some(&30));
+        assert_eq!(c.put(5, Some(3), Arc::new(40)).len(), 1);
+        assert_eq!(c.get(5, 3).as_deref(), Some(&30));
     }
 
     /// A record of a structure in `resource` at `gpu`, for [`MAP`](super::MAP).

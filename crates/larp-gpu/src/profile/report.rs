@@ -219,6 +219,8 @@ impl Session {
 
         let mut cpu = output("cpu-timing.csv")?;
         let mut memory = output("memory.csv")?;
+        let mut rt_memory = output("rt-memory.csv")?;
+        writeln!(rt_memory, "elapsed_seconds,metric,value,unit,source")?;
         writeln!(cpu, "elapsed_seconds,window_seconds,rendered_frames,submit_preparation_ms_per_frame,submit_gpu_wait_ms_per_frame,title_upload_bytes,gpu_queued_busy_percent")?;
         writeln!(memory, "elapsed_seconds,metric,pool,value,unit,source")?;
         for (window, sample) in &self.windows {
@@ -240,6 +242,17 @@ impl Session {
             ] {
                 writeln!(memory, "{elapsed:.6},{key},,{},{unit},{source}", optional(val, ""))?;
             }
+            for &(metric, value, unit) in &sample.rt_memory {
+                writeln!(rt_memory, "{elapsed:.6},{metric},{value},{unit},rt_registry")?;
+            }
+            for (class, values) in ["positions", "structures"].into_iter().zip(sample.rt_sparse) {
+                for ((metric, unit), value) in [
+                    ("reserved", "bytes"), ("held", "bytes"), ("mapped", "chunks"),
+                    ("buffers", "count"), ("whole_fallback_total", "count"), ("refused_total", "count"),
+                ].into_iter().zip(values) {
+                    writeln!(rt_memory, "{elapsed:.6},{class}_{metric},{value},{unit},sparse_account")?;
+                }
+            }
             for &(pool, local, pc) in &sample.pools {
                 writeln!(memory, "{elapsed:.6},tracked_local,{},{local},bytes,internal_account", csv(pool))?;
                 writeln!(memory, "{elapsed:.6},tracked_pc,{},{pc},bytes,internal_account", csv(pool))?;
@@ -247,6 +260,7 @@ impl Session {
         }
         cpu.flush()?;
         memory.flush()?;
+        rt_memory.flush()?;
         let mut threads = output("cpu-threads.csv")?;
         writeln!(threads, "elapsed_seconds,interval_seconds,thread_id,cpu_ms,percent_of_one_logical_cpu")?;
         for pair in self.windows.windows(2) {
