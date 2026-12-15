@@ -77,6 +77,22 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+static PRESSURE_TRIM: AtomicBool = AtomicBool::new(false);
+static LAST_EARLY_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static EARLY_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Called from the existing frame budget sample, not under SPARSE.
+pub(crate) fn sample_pressure(figures: Option<(u64, u64)>) {
+    let enabled = crate::perf_flags::sparse_pressure_trim();
+    let previous = PRESSURE_TRIM.load(Ordering::Relaxed);
+    let next = enabled && crate::urban_rt_policy::sparse_pressure(previous, figures);
+    PRESSURE_TRIM.store(next, Ordering::Relaxed);
+}
+
+/// Cumulative bytes of early unmaps scheduled, not physical heap savings.
+pub(crate) fn profile_early_bytes() -> [u64; 3] {
+    std::array::from_fn(|i| EARLY_BYTES[i].load(Ordering::Relaxed))
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -451,6 +467,8 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
+    let early_frame = PRESSURE_TRIM.load(Ordering::Relaxed).then(crate::frame::current)
+        .filter(|&frame| LAST_EARLY_FRAME.load(Ordering::Relaxed) != frame);
     let now = if urgent {
         crate::host::now_us()
     } else {
@@ -461,7 +479,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         let now = crate::host::now_us();
         #[cfg(all(test, windows))]
         let now = idle_test::NOW.take().unwrap_or(now);
-        if now < next {
+        if now < crate::urban_rt_policy::sparse_deadline(next, early_frame.is_some()) {
             return;
         }
         now
@@ -493,16 +511,38 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let mut early = crate::urban_rt_policy::EarlyBudget::default();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            let normal_due = at.saturating_add(IDLE_US) <= now;
+            let accelerated = !normal_due;
+            if accelerated {
+                let Some(frame) = early_frame else { break };
+                if now < crate::urban_rt_policy::sparse_deadline(at.saturating_add(IDLE_US), true) {
+                    break;
+                }
+                LAST_EARLY_FRAME.store(frame, Ordering::Relaxed);
+                if !early.scan() {
+                    break;
+                }
+            }
+            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else {
+                idle.pop_front();
+                continue;
+            };
+            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                idle.pop_front();
+                continue;
+            }
+            // Limit only the extra early work; normally due and dead
+            // chunks keep their original unbounded retirement path.
+            if accelerated && !early.take(e.chunk) {
                 break;
             }
             idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            if accelerated {
+                EARLY_BYTES[e.class as usize].fetch_add(e.chunk, Ordering::Relaxed);
+            }
             idle_geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
