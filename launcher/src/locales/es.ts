@@ -1361,5 +1361,8 @@ export default {
   "You're up to date": "Tienes la última versión",
   "Your settings, saves and shader cache are kept.": "Se conservarán tus ajustes, partidas guardadas y caché de shaders.",
   "{0} {1} + {0} FG 2×": "{0} en {1} + {0} FG 2×",
-  "{0} · {1} video memory": "{0} · {1} de memoria de video"
+  "{0} · {1} video memory": "{0} · {1} de memoria de video",
+  "Ray Tracing (Advanced)": "Trazado de rayos (avanzado)",
+  "Hardware ray tracing": "Trazado de rayos por hardware",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "Desactivado solo para diagnóstico; puede causar fallos de iluminación o reflejos. Reinicia el juego para aplicar el cambio.",
 } satisfies Record<string, string>

@@ -187,6 +187,21 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
 }
 
 #[test]
+fn rt_mode_reaches_play_and_balanced_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.prepare_mode = "balanced".into();
+    for mode in ["hardware", "off"] {
+        cfg.launch.rt = mode.into();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
+            assert_eq!(child_env(&child, "LARP_RT"), Some(std::ffi::OsStr::new(mode)));
+        }
+    }
+}
+
+#[test]
 fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

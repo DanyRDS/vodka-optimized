@@ -218,6 +218,13 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'rt',
+    label: 'Ray Tracing (Advanced)',
+    description: 'Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.',
+    control: 'select',
+    choices: [['hardware', 'Hardware ray tracing'], ['off', 'Off']],
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
@@ -517,6 +524,7 @@ export const advancedEngineFields: string[] = [
   'dlssPreset',
   'dlssInt8',
   'upscaler_sharpener',
+  'rt',
   'asyncCompute',
   'prepareMode',
   'lazyPipelines',

@@ -1361,5 +1361,8 @@ export default {
   "You're up to date": "لديك أحدث إصدار",
   "Your settings, saves and shader cache are kept.": "سيُحتفظ بإعداداتك وملفات الحفظ وذاكرة التخزين المؤقت للمظللات.",
   "{0} {1} + {0} FG 2×": "{0} {1} + توليد الإطارات بتقنية {0} 2×",
-  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}"
+  "{0} · {1} video memory": "{0} · ذاكرة الفيديو: {1}",
+  "Ray Tracing (Advanced)": "تتبع الأشعة (متقدم)",
+  "Hardware ray tracing": "تتبع الأشعة بالأجهزة",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "الإيقاف للتشخيص فقط وقد يسبب خللاً في الإضاءة أو الانعكاسات. أعد تشغيل اللعبة للتطبيق.",
 } satisfies Record<string, string>

@@ -127,6 +127,9 @@ jobs:
             "- Build ID $buildId"
             "- ZIP SHA-256 $digest"
           ) | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - name: Focused RT launcher regression check
+        working-directory: launcher
+        run: node --test tests/rt.test.mjs
       - uses: actions/upload-artifact@v4
         name: Upload Windows portable artifact
         with:

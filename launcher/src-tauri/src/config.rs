@@ -254,7 +254,7 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
-                if config.launch.rt != "hardware" {
+                if !matches!(config.launch.rt.as_str(), "hardware" | "off") {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
@@ -670,15 +670,24 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_rt_off_to_hardware() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("launcher-config.json"),
-            r#"{"launch": {"rt": "off"}}"#,
-        )
-        .unwrap();
-        let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.launch.rt, "hardware");
+    fn rt_mode_persists_and_invalid_values_fall_back_to_hardware() {
+        assert_eq!(Config::default().launch.rt, "hardware");
+        for (requested, expected) in [
+            ("off", "off"),
+            ("hardware", "hardware"),
+            ("invalid", "hardware"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join("launcher-config.json"),
+                serde_json::json!({"launch": {"rt": requested}}).to_string(),
+            )
+            .unwrap();
+            let loaded = Config::load(dir.path()).unwrap();
+            assert_eq!(loaded.launch.rt, expected);
+            loaded.save(dir.path()).unwrap();
+            assert_eq!(Config::load(dir.path()).unwrap().launch.rt, expected);
+        }
     }
 
     #[test]

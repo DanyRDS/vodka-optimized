@@ -1558,5 +1558,7 @@ export default {
   "You're up to date": "已是最新版本",
   "Your settings, saves and shader cache are kept.": "设置、存档和着色器缓存都会保留。",
   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 帧生成",
-  "{0} · {1} video memory": "{0} · {1} 显存"
+  "{0} · {1} video memory": "{0} · {1} 显存",
+  "Hardware ray tracing": "硬件光线追踪",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "关闭仅用于诊断，可能导致光照或反射异常。重启游戏后生效。",
 } satisfies Record<string, string>

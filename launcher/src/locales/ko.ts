@@ -1574,5 +1574,7 @@ export default {
   "You're up to date": "최신 버전입니다",
   "Your settings, saves and shader cache are kept.": "설정, 저장 데이터, 셰이더 캐시는 유지됩니다.",
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
-  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}"
+  "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
+  "Hardware ray tracing": "하드웨어 레이 트레이싱",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "끄기는 진단 전용이며 조명이나 반사에 문제가 생길 수 있습니다. 적용하려면 게임을 다시 시작하세요.",
 } satisfies Record<string, string>

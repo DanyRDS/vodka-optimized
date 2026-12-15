@@ -1614,5 +1614,7 @@ export default {
   "You're up to date": "У вас последняя версия",
   "Your settings, saves and shader cache are kept.": "Настройки, сохранения и кэш шейдеров останутся на месте.",
   "{0} {1} + {0} FG 2×": "{0} «{1}» + генерация кадров {0} 2×",
-  "{0} · {1} video memory": "{0} · видеопамять: {1}"
+  "{0} · {1} video memory": "{0} · видеопамять: {1}",
+  "Hardware ray tracing": "Аппаратная трассировка",
+  "Off is for diagnostics only and may break lighting or reflections. Restart the game to apply.": "Отключение только для диагностики: возможны дефекты освещения и отражений. Для применения перезапустите игру.",
 } satisfies Record<string, string>

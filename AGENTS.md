@@ -9,3 +9,4 @@
 - Keep proprietary game files, assets, saves, caches and proprietary game SDK files out of the repository and build artifacts.
 - Preserve GPL-3.0-or-later and upstream author attribution.
 - Minimize upstream merge conflicts. Prefer narrow changes and reuse existing infrastructure.
+- For small pull requests, run only relevant targeted checks and the necessary portable build. Full Windows/Linux suites are opt-in via workflow_dispatch (or the full-ci PR label); use them for broad, cross-platform or risky changes. Keep release packaging verification enabled.
