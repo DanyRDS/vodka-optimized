@@ -2582,7 +2582,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = pressure_kept_limit(f.target(), kept_cap(), f.budget, f.used, pressure_kept_enabled());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2650,6 +2650,34 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+// Independent opt-in: lower only the cache of unused textures when a small
+// card approaches its target. Explicit user caps take precedence. No change
+// to requested mip levels, streaming quality, or live texture ownership.
+fn pressure_kept_limit(target: u64, cap: Option<u64>, budget: u64, used: u64, enabled: bool) -> u64 {
+    let normal = kept_limit(target, cap);
+    if enabled && cap.is_none() && budget != 0 && budget < (10u64 << 30)
+        && used.saturating_add(256 << 20) >= target
+    { normal.min(64 << 20) } else { normal }
+}
+
+fn pressure_kept_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PRESSURE_KEPT_MIPS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
+#[test]
+fn pr23_pressure_kept_mips_preserves_explicit_cap() {
+    let target = 6u64 << 30;
+    let budget = 7u64 << 30;
+    let normal = kept_limit(target, None);
+    assert_eq!(pressure_kept_limit(target, None, budget, target, false), normal);
+    assert_eq!(pressure_kept_limit(target, None, budget, target - (512 << 20), true), normal);
+    assert_eq!(pressure_kept_limit(target, None, budget, target, true), 64 << 20);
+    assert_eq!(pressure_kept_limit(target, Some(128 << 20), budget, target, true), 128 << 20);
+    assert_eq!(pressure_kept_limit(target, None, 12 << 30, target, true), normal);
+    assert_eq!(pressure_kept_limit(target, None, 0, target, true), normal);
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

@@ -48,6 +48,8 @@ pub(crate) struct HostHeap {
     /// Cleared to 0 under `made` lock before mutating a slot and stored with
     /// `Release` only after the D3D12 descriptor and `kept` state are committed.
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
+    // Cursor for the opt-in standing-slot experiment; only advanced at idle submissions.
+    stale_cursor: std::sync::atomic::AtomicU32,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
@@ -852,6 +854,7 @@ impl HostHeap {
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            stale_cursor: std::sync::atomic::AtomicU32::new(0),
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
                     count.min(larp_shader::emit::SLOT_STRIDES_COUNT) as usize
@@ -1812,6 +1815,43 @@ impl HostHeap {
             }
         }
         cleared
+    }
+
+    /// Experimental: examine only published, expired ordinary object keys.
+    /// Caller owns the submission lock and has no flights in the air. Do not
+    /// touch registry holds, dynamic/address-only views, buffers, other view
+    /// shapes or AMD's distinct descriptor layout. Never dereference title memory.
+    pub(super) fn sweep_standing(&self, start: u64, step: u64, reclaim: bool) -> [u64; 4] {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut stats = [0; 4]; // scanned, eligible observations, cleared slots, busy stripes
+        if self.sampler || self.amd || self.count == 0 { return stats; }
+        let mut cursor = self.stale_cursor.load(Relaxed) % self.count;
+        let limit = self.count.div_ceil(64).clamp(1, 4096);
+        for _ in 0..limit {
+            let index = cursor;
+            cursor = if cursor + 1 == self.count { 0 } else { cursor + 1 };
+            stats[0] += 1;
+            let key = self.made_ready[index as usize].load(Acquire);
+            if !super::standing_object_key(key) || !super::standing_was_released(key) { continue; }
+            let Some(mut made) = self.made.try_lock(index) else { stats[3] += 1; continue; };
+            if made.get() != key || self.made_ready[index as usize].load(Acquire) != key
+                || self.mirrored_buffer(index) || self.slot_shape(index) != 2
+                || view_at(key as u32, (key >> 32) as u32).is_some()
+                || !self.keeps(index)
+                || !crate::texevents::linger_over(start + step * u64::from(index))
+            { continue; }
+            stats[1] += 1;
+            if reclaim {
+                // Reuse the same invalidation and deferred retirement as the
+                // upstream alias reset. This does not prove the title never
+                // reads an expired slot again; leave disabled by default.
+                self.clear_stale(&mut made, index);
+                stats[2] += 1;
+                if stats[2] == 16 { break; }
+            }
+        }
+        self.stale_cursor.store(cursor, Relaxed);
+        stats
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.

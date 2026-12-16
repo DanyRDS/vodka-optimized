@@ -89,10 +89,11 @@ jobs:
           key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             ${{ steps.tools.outputs.cache }}-
-      - name: Verify clean upstream renderer and HLE source trees
+      - name: Verify pinned PR23 renderer and unchanged upstream HLE/shaders
         run: |
           $expected = @{
-            'crates/larp-gpu' = '31925792f39c1aeaa58860f0cb09abb7faabc150'
+            # PR23: four reviewed experimental lifetime/kept-mip source files.
+            'crates/larp-gpu' = '8a9c752497205f359ed992bbb17afaea5e7a05c1'
             'crates/larp-hle' = 'caaa672bc925e5a23d1a6b63862f64cac4cde432'
             'crates/larp-shader' = 'e4aeb1e3576ecd2cdeb1f1b9f65a78994be1b490'
             'shaders' = '1f490dd148d450e44c67afd7406a0cc57228558f'
@@ -101,7 +102,7 @@ jobs:
           foreach ($path in $expected.Keys) {
             $actual = (git rev-parse "HEAD:$path").Trim()
             if ($LASTEXITCODE -ne 0 -or $actual -cne $expected[$path]) {
-              throw "Clean baseline mismatch: $path ($actual)"
+              throw "Pinned source mismatch: $path ($actual)"
             }
           }
       - name: Build and verify the portable package
@@ -142,6 +143,10 @@ jobs:
             "- Build ID $buildId"
             "- ZIP SHA-256 $digest"
           ) | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - name: Focused PR23 memory policy unit tests
+        run: |
+          cargo test --locked --release -p larp-gpu --lib --target x86_64-pc-windows-msvc pr23_
+          if ($LASTEXITCODE -ne 0) { throw 'PR23 memory policy tests failed.' }
       - name: Focused RT launcher regression check
         working-directory: launcher
         run: node --test tests/rt.test.mjs
