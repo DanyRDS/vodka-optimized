@@ -31,7 +31,7 @@ use crate::tablefill::Described;
 mod water;
 
 // Sample direct dispatch recording without GPU waits or resource ownership.
-type DispatchKey = (bool, &'static str, std::sync::Arc<str>);
+type DispatchKey = (&'static str, &'static str, std::sync::Arc<str>);
 #[derive(Default, Clone, Copy)]
 pub(crate) struct DispatchCpuStats {
     pub(crate) count: u64,
@@ -39,13 +39,21 @@ pub(crate) struct DispatchCpuStats {
     pub(crate) max_ns: u64,
     pub(crate) failed: u64,
 }
-static DISPATCH_CPU: [std::sync::Mutex<std::collections::BTreeMap<DispatchKey, DispatchCpuStats>>; 16] =
-    [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; 16];
+type DispatchMap = std::sync::Mutex<std::collections::BTreeMap<DispatchKey, DispatchCpuStats>>;
+static DISPATCH_CPU: std::sync::Mutex<Vec<std::sync::Arc<DispatchMap>>> = std::sync::Mutex::new(Vec::new());
 static DISPATCH_LOST: AtomicU64 = AtomicU64::new(0);
-static NEXT_DISPATCH_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NEXT_SEED: AtomicU64 = AtomicU64::new(1);
 thread_local! {
-    static DISPATCH_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static DISPATCH_SHARD: usize = NEXT_DISPATCH_SHARD.fetch_add(1, Ordering::Relaxed) % DISPATCH_CPU.len();
+    static DISPATCH_SEQ: std::cell::Cell<u64> = std::cell::Cell::new(
+        NEXT_SEED.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
+    static DISPATCH_LOCAL: Option<std::sync::Arc<DispatchMap>> = {
+        let mut registry = DISPATCH_CPU.lock().unwrap_or_else(|e| e.into_inner());
+        if registry.len() >= 128 { None } else {
+            let map = std::sync::Arc::new(DispatchMap::default());
+            registry.push(map.clone());
+            Some(map)
+        }
+    };
     static BIND_DETAIL_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BIND_DETAIL: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -54,8 +62,7 @@ fn dispatch_cpu_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_DISPATCH_CPU_PROFILE").as_deref() == Ok("1"))
 }
 struct DispatchCpu {
-    mesh: bool,
-    shard: usize,
+    kind: &'static str,
     shaders: std::sync::Arc<str>,
     started: std::time::Instant,
     previous: std::time::Instant,
@@ -64,16 +71,22 @@ struct DispatchCpu {
 }
 impl DispatchCpu {
     fn begin(mesh: bool) -> Option<Self> {
+        Self::begin_kind(if mesh { "mesh" } else { "compute" })
+    }
+    fn begin_kind(kind: &'static str) -> Option<Self> {
         if !dispatch_cpu_enabled() || !crate::profile::advanced() ||
             crate::profile::status() != Some("Recording") { return None; }
         let seq = DISPATCH_SEQ.with(|seq| {
-            let n = seq.get().wrapping_add(1);
+            let mut n = seq.get();
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
             seq.set(n);
             n
         });
         if seq % 16 != 0 { return None; }
         let now = std::time::Instant::now();
-        Some(Self { mesh, shard: DISPATCH_SHARD.with(|s| *s), shaders: std::sync::Arc::from("unresolved"),
+        Some(Self { kind, shaders: std::sync::Arc::from("unresolved"),
             started: now, previous: now, success: false, phases: smallvec::SmallVec::new() })
     }
     fn identify(&mut self, p: &HostPipeline) {
@@ -97,22 +110,28 @@ impl Drop for DispatchCpu {
     fn drop(&mut self) {
         let total = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.phases.push(("total", total));
-        let Ok(mut map) = DISPATCH_CPU[self.shard].try_lock() else {
-            DISPATCH_LOST.fetch_add(self.phases.len() as u64, Ordering::Relaxed);
-            return;
-        };
-        for &(phase, ns) in &self.phases {
-            let key = (self.mesh, phase, self.shaders.clone());
-            if map.len() >= 2048 && !map.contains_key(&key) {
-                DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
-                continue;
+        DISPATCH_LOCAL.with(|local| {
+            let Some(local) = local else {
+                DISPATCH_LOST.fetch_add(self.phases.len() as u64, Ordering::Relaxed);
+                return;
+            };
+            let Ok(mut map) = local.try_lock() else {
+                DISPATCH_LOST.fetch_add(self.phases.len() as u64, Ordering::Relaxed);
+                return;
+            };
+            for &(phase, ns) in &self.phases {
+                let key = (self.kind, phase, self.shaders.clone());
+                if map.len() >= 2048 && !map.contains_key(&key) {
+                    DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let stat = map.entry(key).or_default();
+                stat.count += 1;
+                stat.total_ns = stat.total_ns.saturating_add(ns);
+                stat.max_ns = stat.max_ns.max(ns);
+                stat.failed += u64::from(phase == "total" && !self.success);
             }
-            let stat = map.entry(key).or_default();
-            stat.count += 1;
-            stat.total_ns = stat.total_ns.saturating_add(ns);
-            stat.max_ns = stat.max_ns.max(ns);
-            stat.failed += u64::from(phase == "total" && !self.success);
-        }
+        });
     }
 }
 // Timings are nested within bind, not additive to the enclosing duration.
@@ -129,11 +148,13 @@ impl BindDetail {
         }
     }
 }
-pub(crate) fn dispatch_cpu_snapshot() -> (bool, u64, Vec<(bool, &'static str, std::sync::Arc<str>, DispatchCpuStats)>) {
+pub(crate) fn dispatch_cpu_snapshot() -> (bool, u64, Vec<(&'static str, &'static str, std::sync::Arc<str>, DispatchCpuStats)>) {
     let mut merged = std::collections::BTreeMap::<DispatchKey, DispatchCpuStats>::new();
     if dispatch_cpu_enabled() {
-        for shard in &DISPATCH_CPU {
-            if let Ok(map) = shard.try_lock() {
+        let registry = DISPATCH_CPU.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for shard in &registry {
+            // Export runs off the recording path; include every registered map.
+            if let Ok(map) = shard.lock() {
                 for (key, value) in map.iter() {
                     let stat = merged.entry(key.clone()).or_default();
                     stat.count += value.count;
@@ -145,7 +166,7 @@ pub(crate) fn dispatch_cpu_snapshot() -> (bool, u64, Vec<(bool, &'static str, st
         }
     }
     (dispatch_cpu_enabled(), DISPATCH_LOST.load(Ordering::Relaxed),
-        merged.into_iter().map(|((mesh, phase, shaders), stat)| (mesh, phase, shaders, stat)).collect())
+        merged.into_iter().map(|((kind, phase, shaders), stat)| (kind, phase, shaders, stat)).collect())
 }
 
 
@@ -3748,6 +3769,7 @@ pub(crate) fn dispatched() -> u64 {
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
 fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Lookup<u64> {
+    let mut detail = BindDetail::begin();
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -3756,12 +3778,14 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
     let Some(shadow) = memo.find_ref(address, 1, Asker::RootCbv)? else {
         return Ok(None);
     };
+    detail.phase("root_cbv_lookup");
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh(list, address, len, ask);
+        shadow.refresh_root(list, address, len, ask, false);
+        detail.phase("root_cbv_aligned_refresh");
         return Ok(Some(gpu));
     }
     // Memory the GPU owns: from its host copy, on the card where the list
@@ -3770,6 +3794,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
             inc_card_constants(6);
+            detail.phase("root_cbv_card_constants");
             return Ok(Some(gpu));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -3778,6 +3803,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         return Ok(None);
     };
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+    detail.phase("root_cbv_scratch_fill");
     Ok(Some(gpu))
 }
 
@@ -3816,12 +3842,12 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
             crate::rootsize::used(false, address, size, len, left);
             crate::finals::view_bound(address as usize, len as usize);
         }
-        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
+        shadow.refresh_root(list, address, len, Ask::sized(Who::RootSrvSized, size), true);
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    shadow.refresh_root(list, address, len, Ask::sizeless(Who::RootSrv), false);
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -6199,6 +6225,7 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Lookup<u64> {
+        let mut detail = BindDetail::begin();
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -6222,7 +6249,9 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return Ok(None);
             };
+            detail.phase("root_srv_lookup");
             refresh_root_srv(list, s, address, size, s.left(address));
+            detail.phase(if size != 0 { "root_srv_exact" } else { "root_srv_unsized" });
             (s.gpu(address), s.offset(address))
         };
         Ok(match (biased, offset & 15) {
@@ -10778,6 +10807,7 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
+        let mut cpu = match kind { 2 => DispatchCpu::begin_kind("compute_indirect"), 10 => DispatchCpu::begin_kind("mesh_indirect"), _ => None };
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -10812,6 +10842,7 @@ impl State {
             }
             return false;
         };
+        if let Some(cpu) = &mut cpu { cpu.identify(p); cpu.phase("resolve"); }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed either by a zero-GS vertex replacement
@@ -10999,6 +11030,7 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
+        if let Some(cpu) = &mut cpu { cpu.phase("prepare_arguments"); }
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
@@ -11007,9 +11039,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => if let Some(cpu) = &mut cpu { cpu.bind_detail(|| self.bind(list, p, true)) } else { self.bind(list, p, true) },
             _ => false,
         };
+        if let Some(cpu) = &mut cpu { cpu.phase("bind"); }
         if !ran {
             // Graphics failures were already counted inside prepare_with.
             #[cfg(feature = "diagnostics")]
@@ -11057,6 +11090,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
+        if let Some(cpu) = &mut cpu { cpu.phase("prepare_command"); }
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {
@@ -11091,6 +11125,7 @@ impl State {
         } else {
             inc_drawn();
         }
+        if let Some(cpu) = &mut cpu { cpu.phase("record_command"); cpu.success = true; }
         true
     }
 }
