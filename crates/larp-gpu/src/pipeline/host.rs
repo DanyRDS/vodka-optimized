@@ -908,6 +908,7 @@ pub(crate) struct HostPipeline {
     /// Performance recorder identity and sanitized shader metadata, made on the first sampled mark.
     pub(crate) profile_id: std::sync::OnceLock<u64>,
     pub(crate) profile_shaders: std::sync::OnceLock<Arc<str>>,
+    pub(crate) bind_requirements: std::sync::OnceLock<(bool, bool, bool, bool)>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
 }
@@ -1649,6 +1650,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 profile_id: std::sync::OnceLock::new(),
                 profile_shaders: std::sync::OnceLock::new(),
+                bind_requirements: std::sync::OnceLock::new(),
                 group_base,
             });
         }
@@ -1718,6 +1720,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 profile_id: std::sync::OnceLock::new(),
                 profile_shaders: std::sync::OnceLock::new(),
+                bind_requirements: std::sync::OnceLock::new(),
                 group_base: None,
             });
         }
@@ -1873,6 +1876,7 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             profile_id: std::sync::OnceLock::new(),
             profile_shaders: std::sync::OnceLock::new(),
+            bind_requirements: std::sync::OnceLock::new(),
             group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
