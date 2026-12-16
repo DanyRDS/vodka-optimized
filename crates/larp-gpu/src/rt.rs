@@ -200,18 +200,8 @@ unsafe impl Sync for Ready {}
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
-static OFF: OnceLock<bool> = OnceLock::new();
-
-pub(crate) fn profile_mode() -> Option<&'static str> {
-    match (OFF.get(), READY.get()) {
-        (Some(true), _) => Some("empty-tlas"),
-        (_, Some(Some(_))) => Some("hardware"),
-        (_, Some(None)) => Some("unavailable"),
-        _ => None,
-    }
-}
-
 fn off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
@@ -450,10 +440,6 @@ struct Pool {
     triangles: u64,
     arrays: u64,
     array_bytes: u64,
-    allocated_total: u64,
-    released_total: u64,
-    allocated_bytes: u64,
-    released_bytes: u64,
 }
 
 impl Pool {
@@ -469,10 +455,6 @@ impl Pool {
             triangles: 0,
             arrays: 0,
             array_bytes: 0,
-            allocated_total: 0,
-            released_total: 0,
-            allocated_bytes: 0,
-            released_bytes: 0,
         }
     }
 
@@ -480,8 +462,6 @@ impl Pool {
     fn take(&mut self, len: u64, triangles: u64, array: bool) -> Option<Range> {
         let at = self.free.take(len)?;
         self.used += len;
-        self.allocated_total += 1;
-        self.allocated_bytes += len;
         self.most = self.most.max(self.used);
         if array {
             self.arrays += 1;
@@ -498,8 +478,6 @@ impl Pool {
     fn give(&mut self, r: &Range) {
         self.free.give(r.at, r.len);
         self.used -= r.len;
-        self.released_total += 1;
-        self.released_bytes += r.len;
         if r.array {
             self.arrays -= 1;
             self.array_bytes -= r.len;
@@ -516,10 +494,7 @@ static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 /// The pool's ranges (taken inside [`map`]'s lock where both are held, never the reverse; the
 /// reserved pool's lock, `crate::sparse`, is taken after this one, never before).
 fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
-    let start = lock_start();
-    let guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    lock_end(1, start);
-    guard
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
@@ -1634,18 +1609,12 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
-    let start = lock_start();
-    let guard = MAP.write().unwrap_or_else(|e| e.into_inner());
-    lock_end(2, start);
-    guard
+    MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
 fn map_read() -> std::sync::RwLockReadGuard<'static, Option<Structures>> {
-    let start = lock_start();
-    let guard = MAP.read().unwrap_or_else(|e| e.into_inner());
-    lock_end(3, start);
-    guard
+    MAP.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Changes of what a top level's instance pass reads of the bottom levels in [`MAP`] (their
@@ -1733,19 +1702,10 @@ fn discard(at: u64) {
 struct Recordings {
     writes: Vec<(u64, Arc<Generation>)>,
     prior: Vec<Arc<Generation>>,
-    prior_seen: crate::host::FastSet<u64>,
     submitted: std::sync::atomic::AtomicBool,
 }
 
 impl Recordings {
-    fn keep_prior(&mut self, g: &Arc<Generation>) {
-        if !recording_dedup() || self.prior_seen.insert(g.build) {
-            self.prior.push(g.clone());
-        } else {
-            PRIOR_DUPLICATES.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) {
         let old = m.get(&at);
         let changed = old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
@@ -1756,7 +1716,7 @@ impl Recordings {
                 || s.lease.as_ref().map(Arc::as_ptr) != data.lease.as_ref().map(Arc::as_ptr)
         });
         if let Some(s) = old {
-            for g in s.readers() { self.keep_prior(g); }
+            self.prior.extend(s.readers().cloned());
         }
         let g = m.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
         self.writes.push((at, g));
@@ -1767,17 +1727,8 @@ impl Recordings {
         with(&ENDED, |e| e.remove(&at));
     }
 
-    fn attach(mut self, list: &HostList) {
-        if recording_dedup() {
-            // Writes are already retained for the entire replayable recording.
-            let written: crate::host::FastSet<u64> = self.writes.iter().map(|(_, g)| g.build).collect();
-            let before = self.prior.len();
-            self.prior.retain(|g| !written.contains(&g.build));
-            PRIOR_DUPLICATES.fetch_add((before - self.prior.len()) as u64, Ordering::Relaxed);
-            self.prior_seen = Default::default();
-        }
-        let note = owner_note("recordings", list.id(), None, self.writes.iter().map(|(_, g)| g).chain(self.prior.iter()));
-        list.defer_host(move || { let _ = &note; self.submit(); });
+    fn attach(self, list: &HostList) {
+        list.defer_host(move || self.submit());
     }
 
     fn submit(&self) {
@@ -1810,13 +1761,11 @@ impl Recordings {
         // STARTED includes this submission. Retiring here covers readers
         // submitted after recording and before this writer actually ran.
         if !old.is_empty() || !shown.is_empty() {
-            let note = owner_note("retired_submission", 0, Some(crate::host::started()), old.iter().chain(shown.iter().filter_map(|s| s.generation.as_ref())));
-            crate::host::retire((old, shown, note));
+            crate::host::retire((old, shown));
         }
         if !remakes.is_empty() {
             H[H_RETIRED].fetch_add(remakes.len() as u64, Ordering::Relaxed);
-            let note = owner_note("retired_remake", 0, Some(crate::host::started()), remakes.iter().map(|r| &r.generation));
-            crate::host::retire((remakes, note));
+            crate::host::retire(remakes);
         }
     }
 }
@@ -1990,17 +1939,6 @@ impl<T> LiveCache<T> {
         Self { at: 0, shared: None, scoped: [const { None }; LIVE_SCOPED], next: 0 }
     }
 
-    // Only remove cache-owned references from epochs that get() can no longer use.
-    fn evict_stale(&mut self, current: u64) -> Vec<Arc<T>> {
-        if current <= self.at { return Vec::new(); }
-        self.at = current;
-        self.next = 0;
-        let mut old = Vec::new();
-        old.extend(self.shared.take());
-        old.extend(self.scoped.iter_mut().filter_map(|e| e.take().map(|(_, l)| l)));
-        old
-    }
-
     /// The entry made at `at` that `list` may use.
     fn get(&self, at: u64, list: u64) -> Option<Arc<T>> {
         if self.at != at {
@@ -2015,28 +1953,6 @@ impl<T> LiveCache<T> {
     /// Keeps `live`, made at `at` (scoped to `scope`, if any). What it lets go
     /// of is returned, to be dropped with no lock held.
     fn put(&mut self, at: u64, scope: Option<u64>, live: Arc<T>) -> Vec<Arc<T>> {
-        if live_cache_single() {
-            return self.put_single(at, scope, live);
-        }
-        self.put_with_policy(at, scope, live, live_cache_cleanup())
-    }
-
-    // Match the old single-snapshot retention policy, preserving epoch validation.
-    fn put_single(&mut self, at: u64, scope: Option<u64>, live: Arc<T>) -> Vec<Arc<T>> {
-        if at < self.at { return vec![live]; }
-        self.at = at;
-        let mut old = Vec::new();
-        old.extend(self.shared.take());
-        old.extend(self.scoped.iter_mut().filter_map(|e| e.take().map(|(_, l)| l)));
-        self.next = 0;
-        match scope {
-            None => self.shared = Some(live),
-            Some(list) => self.scoped[0] = Some((list, live)),
-        }
-        old
-    }
-
-    fn put_with_policy(&mut self, at: u64, scope: Option<u64>, live: Arc<T>, cleanup: bool) -> Vec<Arc<T>> {
         let mut old = Vec::new();
         if self.at != at {
             if at < self.at {
@@ -2049,22 +1965,8 @@ impl<T> LiveCache<T> {
             self.next = 0;
         }
         match scope {
-            None => {
-                old.extend(self.shared.replace(live));
-                // get() always returns shared first for this epoch. Scoped entries
-                // are unreachable until the next epoch, which clears them anyway.
-                // Return only cache-owned Arcs; recordings and generations retain
-                // their own owners, and the caller drops these outside LIVE.
-                if cleanup {
-                    old.extend(self.scoped.iter_mut().filter_map(|e| e.take().map(|(_, l)| l)));
-                    self.next = 0;
-                }
-            }
+            None => old.extend(self.shared.replace(live)),
             Some(list) => {
-                if cleanup && self.shared.is_some() {
-                    old.push(live);
-                    return old;
-                }
                 let i = self.scoped.iter().position(|e| e.as_ref().is_some_and(|(id, _)| *id == list))
                     .or_else(|| self.scoped.iter().position(Option::is_none))
                     .unwrap_or_else(|| {
@@ -2079,66 +1981,8 @@ impl<T> LiveCache<T> {
     }
 }
 
-fn live_cache_single() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_LIVE_CACHE_SINGLE").as_deref() == Ok("1"))
-}
-
-fn slab_best_fit() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_SLAB_BEST_FIT").as_deref() == Ok("1"))
-}
-
-fn live_cache_cleanup() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_RT_LIVE_CACHE_CLEANUP").as_deref() != Ok("0"))
-}
-
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
-
-fn idle_reclaim() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_IDLE_RECLAIM").as_deref() == Ok("1"))
-}
-
-static IDLE_EVICTED: AtomicU64 = AtomicU64::new(0);
-
-// Called by the host's existing once-per-second sweep, before submission.
-// Never acquire MAP here or wait for a recorder; release Arcs outside LIVE.
-pub(crate) fn trim_idle_cache() {
-    if !idle_reclaim() { return; }
-    let old = {
-        let Ok(mut cache) = LIVE.try_write() else { return };
-        cache.evict_stale(BOTTOMS.load(Ordering::Acquire))
-    };
-    IDLE_EVICTED.fetch_add(old.len() as u64, Ordering::Relaxed);
-    drop(old);
-}
-
-fn recording_dedup() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_RECORDING_DEDUP").as_deref() == Ok("1"))
-}
-static PRIOR_DUPLICATES: AtomicU64 = AtomicU64::new(0);
-
-fn slab_size_classes() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_SLAB_SIZE_CLASSES").as_deref() == Ok("1"))
-}
-
-// Smaller backing allocations for small structures. No changes to live addresses.
-fn slab_capacity(len: u64, classes: bool) -> u64 {
-    if len > SLAB_OWN { len }
-    else if classes && len <= 64 * 1024 { 1 << 20 }
-    else if classes && len <= 256 * 1024 { 2 << 20 }
-    else { SLAB }
-}
-
-fn slab_dense_fit() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_SLAB_DENSE_FIT").as_deref() == Ok("1"))
-}
 
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
@@ -2272,61 +2116,11 @@ unsafe impl Send for Holds {}
 // SAFETY: as above.
 unsafe impl Sync for Holds {}
 
-type LeaseKeys = BTreeMap<(u64, u64), u64>;
-
-fn generation_keys(g: &Generation, keys: &mut LeaseKeys, seen_holds: &mut BTreeSet<usize>) {
-    if let Some(l) = &g.lease { keys.insert((l.slab, l.at), l.len); }
-    if let Some(h) = &g.holds {
-        if seen_holds.insert(Arc::as_ptr(h) as usize) {
-            for l in &h.leases { keys.insert((l.slab, l.at), l.len); }
-        }
-    }
-}
-
-fn owner_tracking() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| profile_memory_enabled() && std::env::var("LARP_RT_OWNER_TRACKING").as_deref() == Ok("1"))
-}
-
-struct OwnerRecord {
-    kind: &'static str,
-    list: u64,
-    born: std::time::Instant,
-    fence: Option<u64>,
-    keys: LeaseKeys,
-}
-static OWNER_NEXT: AtomicU64 = AtomicU64::new(1);
-static OWNERS: Mutex<BTreeMap<u64, OwnerRecord>> = Mutex::new(BTreeMap::new());
-
-struct OwnerNote(u64);
-impl Drop for OwnerNote {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            OWNERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
-        }
-    }
-}
-
-fn owner_note<'a>(kind: &'static str, list: u64, fence: Option<u64>, generations: impl Iterator<Item = &'a Arc<Generation>>) -> OwnerNote {
-    if !owner_tracking() { return OwnerNote(0); }
-    let mut keys = LeaseKeys::new();
-    let mut seen = BTreeSet::new();
-    for g in generations { generation_keys(g, &mut keys, &mut seen); }
-    if keys.is_empty() { return OwnerNote(0); }
-    let id = OWNER_NEXT.fetch_add(1, Ordering::Relaxed);
-    OWNERS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, OwnerRecord {
-        kind, list, born: std::time::Instant::now(), fence, keys,
-    });
-    OwnerNote(id)
-}
-
 /// Hold one complete generation per recording, including the instance array,
 /// position ranges, leases and spans. Never deduplicate by a reusable GPU VA.
 fn keep_generation(list: &HostList, g: Arc<Generation>) {
     if list.first(Arc::as_ptr(&g) as usize) {
-        let note = owner_note("list_binding", list.id(), None, std::iter::once(&g));
-        // Preserve the same generation owner and its lifetime. Metadata contains no GPU references.
-        list.hold(Box::new((g, note)));
+        list.hold(Box::new(g));
     }
 }
 
@@ -2409,8 +2203,7 @@ fn ended(_at: u64, gone: Option<Displaced>) {
         with(&TOPS, |m| m.remove(&_at));
     }
     if let Some(old) = gone {
-        let note = owner_note("retired_displaced", 0, Some(crate::host::started()), old.versions.readers().chain(old._shown.iter().filter_map(|s| s.generation.as_ref())));
-        crate::host::retire((old, note));
+        crate::host::retire(old);
     }
 }
 
@@ -2594,26 +2387,15 @@ struct Slabs {
     leases: u64,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     leased: u64,
-    // Only instrumented allocations; never retain a GPU resource here.
-    tracked: BTreeMap<(u64, u64), (u64, std::time::Instant)>,
-    allocated_total: u64,
-    released_total: u64,
-    allocated_bytes_total: u64,
-    released_bytes_total: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
 
-static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0,
-    tracked: BTreeMap::new(), allocated_total: 0, released_total: 0,
-    allocated_bytes_total: 0, released_bytes_total: 0 });
+static SLABS: Mutex<Slabs> = Mutex::new(Slabs { by_id: BTreeMap::new(), next: 0, leases: 0, leased: 0 });
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
-    let start = lock_start();
-    let guard = SLABS.lock().unwrap_or_else(|e| e.into_inner());
-    lock_end(0, start);
-    guard
+    SLABS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A structure's range of a [`Slab`]: its bytes are free again when its last holder drops it.
@@ -2646,37 +2428,13 @@ impl Lease {
         let mut s = slabs();
         let found = if len > SLAB_OWN {
             None
-        } else if slab_dense_fit() {
-            // Prefer already dense slabs to avoid repopulating nearly empty slabs.
-            // No movement of live GPU addresses; fall back to allocating if none fit.
-            let choice = s.by_id.iter().filter_map(|(&id, b)| {
-                let (&at, &free) = b.free.0.iter().find(|(_, free)| **free >= len)?;
-                Some((std::cmp::Reverse(b.used.saturating_mul(1000) / b.len.max(1)), id, at, free))
-            }).min();
-            choice.and_then(|(_, id, at, free)| {
-                let b = s.by_id.get_mut(&id)?;
-                b.free.0.remove(&at);
-                if free > len { b.free.0.insert(at + len, free - len); }
-                Some((id, at))
-            })
-        } else if slab_best_fit() {
-            // Smallest adequate free range across existing slabs; tie by oldest slab and offset.
-            let choice = s.by_id.iter().flat_map(|(&id, b)| b.free.0.iter().filter_map(move |(&at, &free)| {
-                (free >= len).then_some((free, id, at))
-            })).min();
-            choice.and_then(|(free, id, at)| {
-                let b = s.by_id.get_mut(&id)?;
-                b.free.0.remove(&at);
-                if free > len { b.free.0.insert(at + len, free - len); }
-                Some((id, at))
-            })
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = slab_capacity(len, slab_size_classes());
+                let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -2695,11 +2453,6 @@ impl Lease {
         let (resource, gpu) = (b.resource.clone(), b.gpu + at);
         s.leases += 1;
         s.leased += len;
-        if profile_memory_enabled() {
-            s.tracked.insert((id, at), (len, std::time::Instant::now()));
-            s.allocated_total += 1;
-            s.allocated_bytes_total += len;
-        }
         Some(Lease { slab: id, at, len, resource, gpu })
     }
 }
@@ -2710,10 +2463,6 @@ impl Drop for Lease {
             let mut s = slabs();
             s.leases -= 1;
             s.leased -= self.len;
-            if let Some((len, _)) = s.tracked.remove(&(self.slab, self.at)) {
-                s.released_total += 1;
-                s.released_bytes_total += len;
-            }
             match s.by_id.get_mut(&self.slab) {
                 Some(b) => {
                     b.free.give(self.at, self.len);
@@ -2728,229 +2477,6 @@ impl Drop for Lease {
             crate::host::retire(b.resource);
         }
     }
-}
-
-// Opt-in acquisition latency counters. Includes lock overhead and scheduling,
-// not just contention; no extra lock and no allocation on the hot path.
-fn lock_profiling() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| profile_memory_enabled() && std::env::var("LARP_RT_LOCK_PROFILE").as_deref() == Ok("1"))
-}
-static LOCK_COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static LOCK_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static LOCK_MAX: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-fn lock_start() -> Option<std::time::Instant> {
-    lock_profiling().then(std::time::Instant::now)
-}
-fn lock_end(index: usize, start: Option<std::time::Instant>) {
-    if let Some(start) = start {
-        let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        LOCK_COUNT[index].fetch_add(1, Ordering::Relaxed);
-        LOCK_NS[index].fetch_add(ns, Ordering::Relaxed);
-        LOCK_MAX[index].fetch_max(ns, Ordering::Relaxed);
-    }
-}
-
-/// Enabled for profiling by default; 0 disables deep snapshots and lease tracking.
-pub(crate) fn profile_memory_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_RT_MEMORY").as_deref() != Ok("0")
-        && matches!(std::env::var("LARP_PROFILE").as_deref(), Ok("standard" | "advanced")))
-}
-
-/// Best-effort profiler snapshot; take at most one lock at a time, never wait
-/// on a hot rendering lock. Missing metrics are omitted, not reported as zero.
-/// Sizes overlap (logical structures, leases and physical backing), not additive.
-pub(crate) fn profile_memory() -> Vec<(&'static str, u64, &'static str)> {
-    let mut out = Vec::with_capacity(160);
-    out.extend([("bottom_size_cache_enabled", u64::from(bottom_size_cache()), "bool"),
-        ("bottom_size_cache_hits", BOTTOM_SIZE_HITS.load(Ordering::Relaxed), "count"),
-        ("bottom_size_cache_misses", BOTTOM_SIZE_MISSES.load(Ordering::Relaxed), "count"),
-        ("compact_decode_enabled", u64::from(compact_decode()), "bool"),
-        ("compact_decode_bytes_saved_total", COMPACT_BYTES.load(Ordering::Relaxed), "bytes"),
-        ("extra_rt_sync_enabled", u64::from(extra_sync()), "bool"),
-        ("extra_rt_barriers_total", EXTRA_BARRIERS.load(Ordering::Relaxed), "count")]);
-    out.extend([("top_size_cache_enabled", u64::from(top_size_cache()), "bool"),
-        ("top_size_cache_hits", TOP_SIZE_HITS.load(Ordering::Relaxed), "count"),
-        ("top_size_cache_misses", TOP_SIZE_MISSES.load(Ordering::Relaxed), "count"),
-        ("batch_decode_reuse_enabled", u64::from(batch_decode_reuse()), "bool"),
-        ("batch_decode_reuse_hits", BATCH_DECODE_HITS.load(Ordering::Relaxed), "count")]);
-    out.extend([("recording_dedup_enabled", u64::from(recording_dedup()), "bool"),
-        ("recording_duplicate_refs_skipped", PRIOR_DUPLICATES.load(Ordering::Relaxed), "count"),
-        ("slab_size_classes_enabled", u64::from(slab_size_classes()), "bool"),
-        ("rt_lock_profile_enabled", u64::from(lock_profiling()), "bool")]);
-    if lock_profiling() {
-        for (i, (count, total, max)) in [
-            ("slabs_lock_count", "slabs_lock_total_ns", "slabs_lock_max_ns"),
-            ("pool_lock_count", "pool_lock_total_ns", "pool_lock_max_ns"),
-            ("map_write_lock_count", "map_write_lock_total_ns", "map_write_lock_max_ns"),
-            ("map_read_lock_count", "map_read_lock_total_ns", "map_read_lock_max_ns"),
-            ("heap_slots_lock_count", "heap_slots_lock_total_ns", "heap_slots_lock_max_ns"),
-        ].into_iter().enumerate() {
-            out.extend([(count, LOCK_COUNT[i].load(Ordering::Relaxed), "count"),
-                (total, LOCK_NS[i].load(Ordering::Relaxed), "ns"),
-                (max, LOCK_MAX[i].load(Ordering::Relaxed), "ns")]);
-        }
-    }
-    out.push(("live_cache_cleanup_enabled", u64::from(live_cache_cleanup()), "bool"));
-    out.extend([("idle_reclaim_enabled", u64::from(idle_reclaim()), "bool"),
-        ("idle_cache_evicted_total", IDLE_EVICTED.load(Ordering::Relaxed), "count"),
-        ("slab_dense_fit_enabled", u64::from(slab_dense_fit()), "bool")]);
-    out.extend([("live_cache_single_enabled", u64::from(live_cache_single()), "bool"),
-        ("slab_best_fit_enabled", u64::from(slab_best_fit()), "bool"),
-        ("owner_tracking_enabled", u64::from(owner_tracking()), "bool")]);
-    if let Ok(slots) = HEAP_SLOTS.try_lock() {
-        let mut keys = LeaseKeys::new();
-        let mut seen = BTreeSet::new();
-        let mut generations = BTreeSet::new();
-        if let Some(slots) = slots.as_ref() {
-            for g in slots.built.values().chain(slots.by_handle.values().filter_map(|(_, s)| s.as_ref())).filter_map(|s| s.generation.as_ref()) {
-                if generations.insert(g.build) { generation_keys(g, &mut keys, &mut seen); }
-            }
-        }
-        out.extend([("descriptor_generation_count", generations.len() as u64, "count"),
-            ("descriptor_unique_lease_bytes", keys.values().copied().sum(), "bytes")]);
-    }
-    if owner_tracking() {
-        if let Ok(owners) = OWNERS.try_lock() {
-            let now = std::time::Instant::now();
-            let finished = crate::host::finished();
-            for (kind, count_key, bytes_key, age_key) in [
-                ("recordings", "recordings_owner_count", "recordings_lease_bytes", "recordings_oldest_ms"),
-                ("list_binding", "list_binding_owner_count", "list_binding_lease_bytes", "list_binding_oldest_ms"),
-                ("retired_submission", "retired_submission_count", "retired_submission_lease_bytes", "retired_submission_oldest_ms"),
-                ("retired_remake", "retired_remake_count", "retired_remake_lease_bytes", "retired_remake_oldest_ms"),
-                ("retired_displaced", "retired_displaced_count", "retired_displaced_lease_bytes", "retired_displaced_oldest_ms"),
-            ] {
-                let mut keys = LeaseKeys::new();
-                let mut count = 0u64;
-                let mut age = 0u64;
-                for o in owners.values().filter(|o| o.kind == kind) {
-                    count += 1;
-                    age = age.max(now.saturating_duration_since(o.born).as_millis().min(u64::MAX as u128) as u64);
-                    keys.extend(o.keys.iter().map(|(k, v)| (*k, *v)));
-                }
-                out.extend([(count_key, count, "count"), (bytes_key, keys.values().copied().sum(), "bytes"), (age_key, age, "ms")]);
-            }
-            let lists: BTreeSet<_> = owners.values().filter(|o| o.list != 0).map(|o| o.list).collect();
-            let waiting = owners.values().filter(|o| o.fence.is_some_and(|f| f > finished)).count();
-            out.extend([("tracked_owner_lists", lists.len() as u64, "count"), ("tracked_owner_fence_wait_count", waiting as u64, "count")]);
-        }
-    }
-    if let Ok(map) = MAP.try_read() {
-        let (mut blas, mut tlas, mut blas_bytes, mut tlas_bytes, mut pending) = (0u64, 0u64, 0u64, 0u64, 0u64);
-        // Deduplicate by live slab/range identity; no Arc clones or ownership changes.
-        let mut direct = BTreeMap::new();
-        let mut tlas_holds = BTreeMap::new();
-        let mut seen_holds = BTreeSet::new();
-        if let Some(map) = map.as_ref() {
-            for s in map.values() {
-                for g in s.readers() {
-                    if let Some(l) = &g.lease { direct.insert((l.slab, l.at), l.len); }
-                    if let Some(h) = &g.holds {
-                        if seen_holds.insert(Arc::as_ptr(h) as usize) {
-                            for l in &h.leases { tlas_holds.insert((l.slab, l.at), l.len); }
-                        }
-                    }
-                }
-                pending += s.pending.len() as u64;
-                if s.top { tlas += 1; tlas_bytes += s.size; }
-                else { blas += 1; blas_bytes += s.size; }
-            }
-        }
-        let direct_bytes: u64 = direct.values().copied().sum();
-        let tlas_bytes_held: u64 = tlas_holds.values().copied().sum();
-        let tlas_only: u64 = tlas_holds.iter().filter(|(k, _)| !direct.contains_key(*k)).map(|(_, v)| *v).sum();
-        out.extend([("registry_direct_lease_bytes", direct_bytes, "bytes"),
-            ("registry_tlas_hold_lease_bytes", tlas_bytes_held, "bytes"),
-            ("registry_tlas_not_direct_lease_bytes", tlas_only, "bytes")]);
-        out.extend([("blas_count", blas, "count"), ("tlas_count", tlas, "count"),
-            ("blas_logical_bytes", blas_bytes, "bytes"), ("tlas_logical_bytes", tlas_bytes, "bytes"),
-            ("pending_generations", pending, "count")]);
-    }
-    if let Ok(s) = SLABS.try_lock() {
-        let capacity: u64 = s.by_id.values().map(|b| b.len).sum();
-        let mut occupancy = [0u64; 5];
-        let mut occupancy_bytes = [0u64; 5];
-        let mut largest_free = 0u64;
-        let mut free_runs = 0u64;
-        for b in s.by_id.values() {
-            let percent = b.used.saturating_mul(100) / b.len.max(1);
-            let bucket = match percent { 0..=9 => 0, 10..=24 => 1, 25..=49 => 2, 50..=74 => 3, _ => 4 };
-            occupancy[bucket] += 1;
-            occupancy_bytes[bucket] += b.len;
-            largest_free = largest_free.max(b.free.0.values().copied().max().unwrap_or(0));
-            free_runs += b.free.0.len() as u64;
-        }
-        for ((count, bytes), (n, size)) in [
-            ("slabs_fill_lt10_count", "slabs_fill_lt10_bytes"),
-            ("slabs_fill_10_24_count", "slabs_fill_10_24_bytes"),
-            ("slabs_fill_25_49_count", "slabs_fill_25_49_bytes"),
-            ("slabs_fill_50_74_count", "slabs_fill_50_74_bytes"),
-            ("slabs_fill_ge75_count", "slabs_fill_ge75_bytes"),
-        ].into_iter().zip(occupancy.into_iter().zip(occupancy_bytes)) {
-            out.extend([(count, n, "count"), (bytes, size, "bytes")]);
-        }
-        let now = std::time::Instant::now();
-        let mut oldest_ms = 0u64;
-        let mut aged_bytes = [0u64; 3];
-        for &(len, born) in s.tracked.values() {
-            let ms = now.saturating_duration_since(born).as_millis().min(u64::MAX as u128) as u64;
-            oldest_ms = oldest_ms.max(ms);
-            for (i, limit) in [10_000, 60_000, 120_000].into_iter().enumerate() {
-                if ms >= limit { aged_bytes[i] += len; }
-            }
-        }
-        out.extend([("slab_largest_free_range", largest_free, "bytes"), ("slab_free_runs", free_runs, "count"),
-            ("lease_tracked_count", s.tracked.len() as u64, "count"), ("lease_oldest_ms", oldest_ms, "ms"),
-            ("lease_age_ge10s_bytes", aged_bytes[0], "bytes"), ("lease_age_ge60s_bytes", aged_bytes[1], "bytes"),
-            ("lease_age_ge120s_bytes", aged_bytes[2], "bytes"), ("lease_allocated_total", s.allocated_total, "count"),
-            ("lease_released_total", s.released_total, "count"), ("lease_allocated_bytes_total", s.allocated_bytes_total, "bytes"),
-            ("lease_released_bytes_total", s.released_bytes_total, "bytes")]);
-        out.extend([("prebuilt_leases", s.leases, "count"), ("prebuilt_leased_bytes", s.leased, "bytes"),
-            ("prebuilt_slab_bytes", capacity, "bytes"), ("prebuilt_slab_free_bytes", capacity.saturating_sub(s.leased), "bytes")]);
-    }
-    if let Ok(p) = POOL.try_lock() {
-        if let Some(p) = p.as_ref() {
-            out.extend([("position_pool_capacity", p.size, "bytes"), ("position_pool_used", p.used, "bytes"),
-                ("position_copy_bytes", p.copy_bytes, "bytes"), ("instance_array_bytes", p.array_bytes, "bytes"),
-                ("position_allocated_total", p.allocated_total, "count"), ("position_released_total", p.released_total, "count"),
-                ("position_allocated_bytes_total", p.allocated_bytes, "bytes"), ("position_released_bytes_total", p.released_bytes, "bytes"),
-                ("position_free_runs", p.free.0.len() as u64, "count"),
-                ("position_largest_free_range", p.free.0.values().copied().max().unwrap_or(0), "bytes")]);
-        }
-    }
-    if let Ok(b) = BLOCKS.try_lock() {
-        let (mut reserved, mut whole) = (0u64, 0u64);
-        for block in b.by_gpu.values() {
-            if block.sparse.is_some() { reserved += block.width; } else { whole += block.width; }
-        }
-        out.extend([("title_block_reserved", reserved, "bytes"), ("title_block_whole", whole, "bytes")]);
-    }
-    if let Ok(c) = LIVE.try_read() {
-        let mut lease_refs = 0u64;
-        let mut span_refs = 0u64;
-        let mut range_refs = 0u64;
-        let mut unique = BTreeMap::new();
-        for live in c.shared.iter().chain(c.scoped.iter().flatten().map(|(_, l)| l)) {
-            lease_refs += live.holds.leases.len() as u64;
-            for l in &live.holds.leases { unique.insert((l.slab, l.at), l.len); }
-            span_refs += live.holds.spans.len() as u64;
-            range_refs += live.ranges.len() as u64;
-        }
-        out.push(("live_cache_unique_lease_bytes", unique.values().copied().sum::<u64>(), "bytes"));
-        out.extend([("live_shared_entries", u64::from(c.shared.is_some()), "count"),
-            ("live_scoped_entries", c.scoped.iter().flatten().count() as u64, "count"),
-            ("live_lease_refs", lease_refs, "count"), ("live_span_refs", span_refs, "count"),
-            ("live_range_refs", range_refs, "count")]);
-    }
-    if let Ok(c) = LIVE_SLAB.try_lock() {
-        if let Some(c) = c.as_ref() {
-            out.extend([("live_current_slab_capacity", c.slab.cap, "bytes"), ("live_current_slab_cursor", c.used, "bytes")]);
-        }
-    }
-    out.push(("rehydrate_scratch_peak_per_call", SCRATCH_MOST.load(Ordering::Relaxed), "bytes"));
-    out
 }
 
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
@@ -3314,10 +2840,7 @@ unsafe impl Send for Slots {}
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
-    let start = lock_start();
-    let guard = HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    lock_end(4, start);
-    guard
+    HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Changes of [`HEAP_SLOTS`]: bumped under its lock by every taker that may
@@ -4127,7 +3650,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            recording.keep_prior(&from);
+            recording.prior.push(from.clone());
             recording.put(m, dest, access.list, Structure {
                 resource: resource.clone(),
                 gpu,
@@ -4314,110 +3837,6 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
-// The device is process-lifetime READY. Cache only TLAS sizes: the complete
-// scalar input tuple is sufficient, with address presence preserved. No BLAS
-// geometry hashes or cached GPU data. Thread-local bounded map avoids contention.
-type TopSizeKey = (i32, i32, u32, i32, bool);
-thread_local! {
-    static TOP_SIZE_CACHE: std::cell::RefCell<BTreeMap<TopSizeKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
-static TOP_SIZE_HITS: AtomicU64 = AtomicU64::new(0);
-static TOP_SIZE_MISSES: AtomicU64 = AtomicU64::new(0);
-fn top_size_cache() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_TOP_SIZE_CACHE").as_deref() == Ok("1"))
-}
-
-// Exact scalar BLAS keys, restricted to small triangle descriptor arrays.
-// No addresses retained: the sizing API may inspect nullness, not buffer contents.
-type BottomSizeKey = (i32, i32, Vec<[u64; 10]>);
-thread_local! {
-    static BOTTOM_SIZE_CACHE: std::cell::RefCell<BTreeMap<BottomSizeKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>> =
-        const { std::cell::RefCell::new(BTreeMap::new()) };
-}
-static BOTTOM_SIZE_HITS: AtomicU64 = AtomicU64::new(0);
-static BOTTOM_SIZE_MISSES: AtomicU64 = AtomicU64::new(0);
-static COMPACT_BYTES: AtomicU64 = AtomicU64::new(0);
-static EXTRA_BARRIERS: AtomicU64 = AtomicU64::new(0);
-fn bottom_size_cache() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_BOTTOM_SIZE_CACHE").as_deref() == Ok("1"))
-}
-fn compact_decode() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_COMPACT_DECODE").as_deref() == Ok("1"))
-}
-fn extra_sync() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_EXTRA_SYNC").as_deref() == Ok("1"))
-}
-
-fn query_prebuild(ready: &Ready, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS)
-    -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
-    let query = || {
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: caller retains the descriptions through the synchronous query.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
-        info
-    };
-    if bottom_size_cache()
-        && inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
-        && inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY
-        && (1..=32).contains(&inputs.NumDescs)
-    {
-        // SAFETY: host_inputs borrows a live geometry array for this synchronous call.
-        let ptr = unsafe { inputs.Anonymous.pGeometryDescs };
-        if ptr.is_null() { return query(); }
-        let descs = unsafe { std::slice::from_raw_parts(ptr, inputs.NumDescs as usize) };
-        let mut fields = Vec::with_capacity(descs.len());
-        for d in descs {
-            if d.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { return query(); }
-            let t = unsafe { d.Anonymous.Triangles };
-            fields.push([d.Type.0 as u64, d.Flags.0 as u64,
-                t.IndexFormat.0 as u64, t.VertexFormat.0 as u64,
-                t.IndexCount as u64, t.VertexCount as u64, t.VertexBuffer.StrideInBytes,
-                u64::from(t.Transform3x4 != 0), u64::from(t.IndexBuffer != 0),
-                u64::from(t.VertexBuffer.StartAddress != 0)]);
-        }
-        let key = (inputs.Flags.0, inputs.DescsLayout.0, fields);
-        return BOTTOM_SIZE_CACHE.with(|cache| {
-            if let Some(info) = cache.borrow().get(&key).copied() {
-                BOTTOM_SIZE_HITS.fetch_add(1, Ordering::Relaxed);
-                return info;
-            }
-            BOTTOM_SIZE_MISSES.fetch_add(1, Ordering::Relaxed);
-            let info = query();
-            if info.ResultDataMaxSizeInBytes != 0 {
-                let mut cache = cache.borrow_mut();
-                if cache.len() >= 512 { cache.clear(); }
-                cache.insert(key, info);
-            }
-            info
-        });
-    }
-    if !top_size_cache() || inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
-        return query();
-    }
-    // SAFETY: host_inputs sets InstanceDescs for TOP_LEVEL.
-    let key = (inputs.Type.0, inputs.Flags.0, inputs.NumDescs, inputs.DescsLayout.0,
-        unsafe { inputs.Anonymous.InstanceDescs != 0 });
-    TOP_SIZE_CACHE.with(|cache| {
-        if let Some(info) = cache.borrow().get(&key).copied() {
-            TOP_SIZE_HITS.fetch_add(1, Ordering::Relaxed);
-            return info;
-        }
-        TOP_SIZE_MISSES.fetch_add(1, Ordering::Relaxed);
-        let info = query();
-        if info.ResultDataMaxSizeInBytes != 0 {
-            let mut cache = cache.borrow_mut();
-            if cache.len() >= 512 { cache.clear(); }
-            cache.insert(key, info);
-        }
-        info
-    })
-}
-
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -4439,7 +3858,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    job.info = query_prebuild(ready, &inputs);
+    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
 
 thread_local! {
@@ -4588,29 +4007,23 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
 /// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
 /// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
 /// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FastTraceMode { Off, TlasOnly, All }
-
-static FAST_TRACE_MODE: OnceLock<FastTraceMode> = OnceLock::new();
-
-pub(crate) fn profile_fast_trace() -> Option<&'static str> {
-    FAST_TRACE_MODE.get().map(|mode| match mode {
-        FastTraceMode::Off => "off",
-        FastTraceMode::TlasOnly => "top",
-        FastTraceMode::All => "all",
-    })
-}
-
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    let mode = *FAST_TRACE_MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => FastTraceMode::Off,
-        Some("all" | "blas") => FastTraceMode::All,
-        _ => FastTraceMode::TlasOnly,
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Off,
+        TlasOnly,
+        All,
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => Mode::Off,
+        Some("all" | "blas") => Mode::All,
+        _ => Mode::TlasOnly,
     });
     let promote = match mode {
-        FastTraceMode::Off => false,
-        FastTraceMode::TlasOnly => top,
-        FastTraceMode::All => top || flags & ALLOW_UPDATE == 0,
+        Mode::Off => false,
+        Mode::TlasOnly => top,
+        Mode::All => top || flags & ALLOW_UPDATE == 0,
     };
     if promote {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
@@ -4909,7 +4322,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let info = query_prebuild(ready, &inputs);
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -5240,22 +4655,12 @@ mod indexed_table_tests {
 /// result is read-only after the UAV transition, through the list's own hold.
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
-struct LastDecode<const N: usize> {
-    last: Option<(u64, [u32; N], u64)>,
-    batch: BTreeMap<(u64, [u32; N]), u64>,
-}
-impl<const N: usize> Default for LastDecode<N> {
-    fn default() -> Self { Self { last: None, batch: BTreeMap::new() } }
-}
-fn batch_decode_reuse() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_RT_BATCH_DECODE_REUSE").as_deref() == Ok("1"))
-}
-static BATCH_DECODE_HITS: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
 
 impl<const N: usize> LastDecode<N> {
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.last
+        if let Some((old, params, output)) = self.0
             && old == source
             && params == constants
         {
@@ -5263,35 +4668,9 @@ impl<const N: usize> LastDecode<N> {
             DECODES_REUSED.fetch_add(1, Ordering::Relaxed);
             return output;
         }
-        if batch_decode_reuse() {
-            if let Some(&output) = self.batch.get(&(source, constants)) {
-                self.last = Some((source, constants, output));
-                BATCH_DECODE_HITS.fetch_add(1, Ordering::Relaxed);
-                return output;
-            }
-        }
         dispatch();
-        self.last = Some((source, constants, next));
-        if batch_decode_reuse() && self.batch.len() < 4096 {
-            self.batch.insert((source, constants), next);
-        }
+        self.0 = Some((source, constants, next));
         next
-    }
-}
-
-// Plan only first occurrences within each independent decoder pass.
-// Use the same exact source and constants as LastDecode. No cross-call reuse.
-#[derive(Default)]
-struct DecodePlan<const N: usize> {
-    offsets: BTreeMap<(u64, [u32; N]), u64>,
-}
-impl<const N: usize> DecodePlan<N> {
-    fn reserve(&mut self, source: u64, constants: [u32; N], bytes: u64, end: &mut u64) -> (u64, bool) {
-        if let Some(&offset) = self.offsets.get(&(source, constants)) { return (offset, false); }
-        let offset = *end;
-        *end += bytes;
-        self.offsets.insert((source, constants), offset);
-        (offset, true)
     }
 }
 
@@ -5445,36 +4824,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
-    let original_decoded: u64 = jobs
+    let decoded: u64 = jobs
         .iter()
         .flat_map(|j| {
             let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
             indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
         })
         .sum();
-    let compact = compact_decode();
-    let mut index_plan = DecodePlan::<5>::default();
-    let mut position_plan = DecodePlan::<4>::default();
-    let mut index_offsets = Vec::new();
-    let mut position_offsets = Vec::new();
-    let mut decoded = original_decoded;
-    if compact {
-        decoded = 0;
-        for job in &jobs {
-            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
-                let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
-                let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
-                index_offsets.push(index_plan.reserve(source, constants, decoded_indices(triangles), &mut decoded));
-            }
-        }
-        for job in &jobs {
-            for &(_, (source, bias), vertices, stride) in &job.positions {
-                let constants = [vertices, stride, bias as u32, 0];
-                position_offsets.push(position_plan.reserve(source, constants,
-                    (u64::from(vertices) * 12).next_multiple_of(256), &mut decoded));
-            }
-        }
-    }
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
@@ -5489,10 +4845,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         };
         // Preserve the original allocation and offsets even on a hit. No
         // lookup table or separate sizing pass for unrelated geometries.
-        COMPACT_BYTES.fetch_add(original_decoded - decoded, Ordering::Relaxed);
         let mut at = 0u64;
-        let mut index_offsets = index_offsets.into_iter();
-        let mut position_offsets = position_offsets.into_iter();
         let mut indices = LastDecode::default();
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -5502,21 +4855,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // SAFETY: geometry() produces only triangle descriptions.
                 let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
                 let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
-                let (offset, first) = if compact { index_offsets.next().expect("matching decode plan") } else { (at, true) };
-                let dispatch = || {
+                let gpu = indices.output(source, constants, base + at, || {
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
                         l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                         l.list.SetComputeRootShaderResourceView(1, source);
-                        l.list.SetComputeRootUnorderedAccessView(2, base + offset);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
                         l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     }
                     C[C_DECODED].fetch_add(1, Ordering::Relaxed);
-                };
-                let gpu = if compact {
-                    if first { dispatch(); }
-                    base + offset
-                } else { indices.output(source, constants, base + at, dispatch) };
+                });
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
                 at += decoded_indices(triangles);
             }
@@ -5528,22 +4876,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let constants = [vertices, stride, bias as u32, 0];
-                let (offset, first) = if compact { position_offsets.next().expect("matching decode plan") } else { (at, true) };
-                let dispatch = || {
+                let gpu = positions.output(source, constants, base + at, || {
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
                         l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                         l.list.SetComputeRootShaderResourceView(1, source);
-                        l.list.SetComputeRootUnorderedAccessView(2, base + offset);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
                         l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     }
                     C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                     C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
-                };
-                let gpu = if compact {
-                    if first { dispatch(); }
-                    base + offset
-                } else { positions.output(source, constants, base + at, dispatch) };
+                });
                 job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
             }
@@ -5941,8 +5284,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     l.flush_pending_barriers();
-    if extra_sync() || ready.rt_host.order_position_copies(!writes.is_empty()) {
-        if extra_sync() { EXTRA_BARRIERS.fetch_add(1, Ordering::Relaxed); }
+    if ready.rt_host.order_position_copies(!writes.is_empty()) {
         // NVIDIA/vkd3d-proton can hang if builds overlap position dispatches
         // (#6204). This is separate from the inter-build scratch barriers.
         // SAFETY: an open list, after the position copies and before any build.
@@ -5979,10 +5321,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
-            if extra_sync() {
-                l4.ResourceBarrier(&[uav_barrier()]);
-                EXTRA_BARRIERS.fetch_add(1, Ordering::Relaxed);
-            }
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
@@ -8638,91 +7976,6 @@ mod cpu_overhaul_tests {
         assert!(c.put(5, Some(1), stale).is_empty());
         assert!(c.get(5, 1).is_none());
         assert_eq!(c.get(6, 1).as_deref(), Some(&60));
-    }
-
-    #[test]
-    fn live_cache_shared_releases_only_unreachable_cache_owners() {
-        let mut c = LiveCache::<u32>::new();
-        let recording = Arc::new(10);
-        c.put_with_policy(5, Some(1), recording.clone(), true);
-        c.put_with_policy(5, Some(2), Arc::new(20), true);
-        let retired = c.put_with_policy(5, None, Arc::new(30), true);
-        assert_eq!(retired.len(), 2);
-        assert_eq!(c.scoped.iter().flatten().count(), 0);
-        drop(retired);
-        assert_eq!(Arc::strong_count(&recording), 1);
-        assert_eq!(*recording, 10);
-        assert_eq!(c.get(5, 1).as_deref(), Some(&30));
-        assert_eq!(c.put_with_policy(5, Some(3), Arc::new(40), true).len(), 1);
-        assert_eq!(c.get(5, 3).as_deref(), Some(&30));
-    }
-
-    #[test]
-    fn compact_decode_plan_reuses_only_exact_inputs() {
-        let mut p = super::DecodePlan::<2>::default();
-        let mut end = 0;
-        assert_eq!(p.reserve(10, [1, 2], 256, &mut end), (0, true));
-        assert_eq!(p.reserve(20, [1, 2], 512, &mut end), (256, true));
-        assert_eq!(p.reserve(10, [1, 2], 256, &mut end), (0, false));
-        assert_eq!(p.reserve(10, [1, 3], 256, &mut end), (768, true));
-        assert_eq!(end, 1024);
-    }
-
-    #[test]
-    fn slab_size_classes_preserve_large_allocations() {
-        use super::slab_capacity;
-        assert_eq!(slab_capacity(256, false), 4 << 20);
-        assert_eq!(slab_capacity(64 << 10, true), 1 << 20);
-        assert_eq!(slab_capacity(256 << 10, true), 2 << 20);
-        assert_eq!(slab_capacity(1 << 20, true), 4 << 20);
-        assert_eq!(slab_capacity(3 << 20, true), 3 << 20);
-    }
-
-    #[test]
-    fn stale_cache_eviction_preserves_current_and_external_owners() {
-        let mut c = LiveCache::<u32>::new();
-        let recording = Arc::new(10);
-        c.put_with_policy(5, Some(1), recording.clone(), false);
-        c.put_with_policy(5, None, Arc::new(20), false);
-        assert!(c.evict_stale(4).is_empty());
-        assert!(c.evict_stale(5).is_empty());
-        let old = c.evict_stale(6);
-        assert_eq!(old.len(), 2);
-        drop(old);
-        assert_eq!(Arc::strong_count(&recording), 1);
-        assert!(c.get(5, 1).is_none());
-        assert!(c.get(6, 1).is_none());
-        c.put_with_policy(6, None, Arc::new(30), false);
-        assert_eq!(c.get(6, 1).as_deref(), Some(&30));
-    }
-
-    #[test]
-    fn live_cache_single_keeps_only_latest_snapshot() {
-        let mut c = LiveCache::<u32>::new();
-        let recording = Arc::new(10);
-        c.put_single(5, Some(1), recording.clone());
-        let retired = c.put_single(5, Some(2), Arc::new(20));
-        assert_eq!(retired.len(), 1);
-        drop(retired);
-        assert_eq!(Arc::strong_count(&recording), 1);
-        assert!(c.get(5, 1).is_none());
-        assert_eq!(c.get(5, 2).as_deref(), Some(&20));
-        c.put_single(6, None, Arc::new(30));
-        assert_eq!(c.get(6, 1).as_deref(), Some(&30));
-        assert_eq!(c.put_single(5, None, Arc::new(40)).len(), 1);
-        assert_eq!(c.get(6, 1).as_deref(), Some(&30));
-    }
-
-    #[test]
-    fn live_cache_cleanup_off_preserves_upstream_scoped_entries() {
-        let mut c = LiveCache::<u32>::new();
-        c.put_with_policy(5, Some(1), Arc::new(10), false);
-        assert!(c.put_with_policy(5, None, Arc::new(20), false).is_empty());
-        assert_eq!(c.scoped.iter().flatten().count(), 1);
-        assert_eq!(c.get(5, 1).as_deref(), Some(&20));
-        c.put_with_policy(5, Some(2), Arc::new(30), false);
-        assert_eq!(c.scoped.iter().flatten().count(), 2);
-        assert_eq!(c.get(5, 2).as_deref(), Some(&20));
     }
 
     /// A record of a structure in `resource` at `gpu`, for [`MAP`](super::MAP).

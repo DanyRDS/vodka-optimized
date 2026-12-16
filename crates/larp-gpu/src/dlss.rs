@@ -299,16 +299,6 @@ pub fn status() -> String {
 
 /// What the title is answered with: at its first question what is asked,
 /// from then on what its last frame reset took ([`resetting`]).
-pub(crate) fn profile_taken() -> Option<(&'static str, f32, Option<u32>)> {
-    let taken = TAKEN.load(Relaxed);
-    if taken == NOT_TAKEN {
-        return None;
-    }
-    let upscaler = upscaler_of(taken);
-    let preset = if upscaler == DLSS { NGX.get().map(|ngx| ngx.preset) } else { None };
-    Some((name(upscaler), f32::from_bits(taken as u32), preset))
-}
-
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {

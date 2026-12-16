@@ -44,21 +44,6 @@ pub fn run(
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
         }
     }
-    let mode = larp_gpu::profile::Mode::from_env();
-    if execute && mode != larp_gpu::profile::Mode::Off {
-        match larp_core::config::benchmark_profile() {
-            Ok(root) => larp_gpu::profile::configure(mode, root, larp_gpu::profile::Metadata {
-                recording_priority: larp_hle::modules::placement::recording_priority_observed,
-                population: larp_hle::population::profile_scales,
-                upstream: env!("VODKA_UPSTREAM_VERSION"),
-                build: env!("VODKA_BUILD_ID"),
-                commit: option_env!("VODKA_COMMIT_SHA"),
-                game: larp_game::identify(&hash).map(|build| build.label),
-                console: match console { Console::SeriesX => "series-x", Console::SeriesS => "series-s" },
-            }),
-            Err(_) => tracing::warn!("performance profiler could not locate the Optimized profile"),
-        }
-    }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.

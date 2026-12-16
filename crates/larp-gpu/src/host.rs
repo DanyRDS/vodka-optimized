@@ -218,7 +218,6 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    profile_hz: [std::sync::OnceLock<u64>; 2],
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -932,7 +931,6 @@ fn sweep() {
     crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
-    crate::rt::trim_idle_cache();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -1475,8 +1473,6 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// card reached it with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
-// The existing queue-occupancy sampler is usable only with both idle watchers.
-static PROFILE_CARD_CLOCK_READY: AtomicBool = AtomicBool::new(false);
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -2601,7 +2597,6 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         Ok(Host {
             device,
             queues: [queue, compute],
-            profile_hz: std::array::from_fn(|_| std::sync::OnceLock::new()),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -4973,12 +4968,6 @@ struct Deferred {
 pub(crate) struct DeferredRefreshBatch<'a> {
     deferred: &'a mut Deferred,
     held_lately: &'a HeldLately,
-}
-
-static ROOT_REFRESH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static ROOT_REFRESH_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) fn root_refresh_stats() -> (u64, u64) {
-    (ROOT_REFRESH_HITS.load(Ordering::Relaxed), ROOT_REFRESH_MISSES.load(Ordering::Relaxed))
 }
 
 impl DeferredRefreshBatch<'_> {
@@ -8360,11 +8349,9 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
-            let mut watcher_ready = true;
             for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let name = format!("larp-card-clock-{}", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_watch(clock, queue)) {
-                    watcher_ready = false;
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
                 }
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
@@ -8372,7 +8359,6 @@ impl Host {
                     tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
                 }
             }
-            PROFILE_CARD_CLOCK_READY.store(watcher_ready, Ordering::Release);
         });
         Some(clock)
     }
@@ -10869,29 +10855,6 @@ impl Host {
         }
     }
 
-    pub(crate) fn profile_adapter(&self) -> Option<(String, u64)> {
-        // SAFETY: this reads immutable adapter information.
-        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
-        let end = desc.Description.iter().position(|&ch| ch == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64))
-    }
-
-    pub(crate) fn profile_driver_version(&self) -> Option<String> {
-        // SAFETY: DXGI exposes the active adapter's UMD package version for IDXGIDevice.
-        let version = unsafe { self.adapter.as_ref()?.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
-        (version != 0).then(|| format!("{}.{}.{}.{}", version >> 48,
-            (version >> 32) & 0xffff, (version >> 16) & 0xffff, version & 0xffff))
-    }
-
-    pub(crate) fn profile_timestamp_hz(&self, queue: usize) -> Option<u64> {
-        // SAFETY: query the clock of the queue that ran this list.
-        let slot = self.profile_hz.get(queue)?;
-        if let Some(&hz) = slot.get() { return Some(hz); }
-        let hz = unsafe { self.queues.get(queue)?.GetTimestampFrequency().ok() }.filter(|&hz| hz != 0)?;
-        let _ = slot.set(hz);
-        Some(hz)
-    }
-
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
@@ -12799,7 +12762,7 @@ impl HostList {
         if self.has_gpu_work() {
             crate::cardzones::close(self);
         } else {
-            self.zones.reset_as(crate::profile::Discard::Empty);
+            self.zones.reset();
         }
         #[cfg(feature = "diagnostics")]
         if self.has_gpu_work() && let Some((heap, back)) = self.stamps() {
@@ -12911,7 +12874,6 @@ impl HostList {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
             deferred.clear();
-            self.refresh_epoch.fetch_add(1, Ordering::Release);
             if had_held {
                 for set in &self.held_lately {
                     for held in &set.0 {
@@ -13095,7 +13057,7 @@ impl HostList {
     /// with work besides the recorded title barrier batches.
     fn fold_barriers(&self, enabled: bool, take: bool, merges: impl FnOnce() -> bool) -> Option<Vec<crate::barriers::Batch>> {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS && merges() {
-            self.zones.reset_as(crate::profile::Discard::Folded);
+            self.zones.reset();
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
             return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
         }
@@ -13366,8 +13328,8 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         if twin.through.is_some() {
-
-            if sub != crate::barriers::WHOLE && !*LARP_PLANE_RANGES.get_or_init(|| opt_flag("LARP_PLANE_RANGES")) {
+            static PARTIAL: OnceLock<bool> = OnceLock::new();
+            if sub != crate::barriers::WHOLE && !*PARTIAL.get_or_init(|| opt_flag("LARP_PLANE_RANGES")) {
                 return false;
             }
             let Some(range) = plane_range(sub, depth.shape()) else { return false };
@@ -13394,10 +13356,10 @@ impl HostList {
         if let Some(next) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
         {
-
+            static TRIM: OnceLock<bool> = OnceLock::new();
             let allow_strip = twin.through.is_none()
                 && depth.shape()[2] == 1
-                && *LARP_TWIN_STRIPS.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
+                && *TRIM.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
             let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             if tracker.covers(next) {
                 return false;
@@ -13659,7 +13621,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Release);
+        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -13885,37 +13847,6 @@ impl HostList {
         let mut deferred = self.deferred();
         let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
         f(&mut batch);
-    }
-
-    /// Root-only fast path for a refresh already registered on this recording.
-    /// A hit is a witness of membership in Deferred::refreshed, not a cache
-    /// of buffer contents. The existing Step retains the shadow.
-    pub(crate) fn defer_root_refresh(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>,
-        address: usize, len: usize, ask: Ask, exact: bool) {
-        type Key = (usize, usize, usize);
-        thread_local! {
-            static RECENT: std::cell::RefCell<((u64, u64), [Option<Key>; 32])> =
-                const { std::cell::RefCell::new(((0, 0), [None; 32])) };
-        }
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | if exact { 1 << 63 } else { 0 });
-        let slot = ((key.0 >> 4) ^ (key.1 >> 4) ^ key.2 ^ (key.2 >> 32)) & 31;
-        let epoch = (self.id(), self.refresh_epoch.load(Ordering::Acquire));
-        let hit = RECENT.with_borrow(|c| c.0 == epoch && c.1[slot] == Some(key));
-        if hit {
-            ROOT_REFRESH_HITS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let mut deferred = self.deferred();
-        let epoch = (self.id(), self.refresh_epoch.load(Ordering::Acquire));
-        if deferred.refreshed.insert(key) {
-            deferred.copies.push(if exact { Step::Exact(shadow.clone(), address, len, ask) }
-                else { Step::Refresh(shadow.clone(), address, len, ask) });
-        }
-        RECENT.with_borrow_mut(|c| {
-            if c.0 != epoch { *c = (epoch, [None; 32]); }
-            c.1[slot] = Some(key);
-        });
-        ROOT_REFRESH_MISSES.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -14516,7 +14447,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Release);
+        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -15980,7 +15911,6 @@ impl Meter {
         }
         self.plots.frame();
         crate::list::thin_frame(now);
-        crate::profile::frame(now, || unsafe { GetForegroundWindow() == hwnd });
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -16112,21 +16042,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        let busy = card_clock_line(frames, ms);
-        crate::overlay::perf::second(busy, copy_mb);
-        if crate::profile::recording() {
-            crate::profile::window(crate::profile::Window {
-                now,
-                seconds: elapsed.as_secs_f64(),
-                frames: frames as u64,
-                prep_ms: cpu,
-                wait_ms: gpu,
-                copied_bytes: prep[1],
-                queued_busy: PROFILE_CARD_CLOCK_READY.load(Ordering::Acquire).then_some(busy),
-                dimensions: crate::dlss::dispatch_sizes(),
-                present_interval: None,
-            });
-        }
+        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::heaps::second();
         crate::heapfeed::line(frames);
@@ -16651,7 +16567,6 @@ impl Host {
                     crate::xefg::before_present();
                 }
                 let (sync_interval, flags) = present_params();
-                crate::profile::present_interval(sync_interval);
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
@@ -17091,24 +17006,23 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
-    fn video_segment(&self, segment: DXGI_MEMORY_SEGMENT_GROUP) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO> {
-        let adapter = self.adapter.as_ref()?;
-        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: this read-only query fills our structure.
-        unsafe { adapter.QueryVideoMemoryInfo(0, segment, &mut info) }.ok()?;
-        Some(info)
-    }
-
-    pub(crate) fn profile_video_memory(&self) -> [Option<(u64, u64)>; 2] {
-        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL]
-            .map(|segment| self.video_segment(segment).map(|info| (info.Budget, info.CurrentUsage)))
-    }
-
     /// The card's memory as the system accounts it to this process, in
-    /// bytes: local budget and usage, then non-local budget and usage.
+    /// bytes: the budget and the use of the card's own memory, then of the
+    /// PC's memory shared with the card (where the system moves what does
+    /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
-        let own = self.video_segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
-        let shared = self.video_segment(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        let adapter = self.adapter.as_ref()?;
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain queries that fill our structures.
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+                .ok()?;
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
+                .ok()?;
+        }
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -18641,12 +18555,14 @@ fn opt_flag(name: &str) -> bool {
 /// and per-resource invalidation so unrelated writes and buffer-only compute
 /// dispatches do not force redundant 4K depth/twin copies.
 pub(crate) fn twin_versioning() -> bool {
-    *LARP_TWIN_VERSIONING.get_or_init(|| opt_flag("LARP_TWIN_VERSIONING"))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_TWIN_VERSIONING"))
 }
 
 /// Allow a wholly empty padded SRV to use the shared zero buffer.
 pub(crate) fn shadow_pad_elide() -> bool {
-    *LARP_SHADOW_PAD_ELIDE.get_or_init(|| opt_flag("LARP_SHADOW_PAD_ELIDE"))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_SHADOW_PAD_ELIDE"))
 }
 
 /// Tracks up to 8 simultaneously synchronized `(depth, colour)` pairs on a
@@ -20032,18 +19948,4 @@ mod removal_report_tests {
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
     }
-}
-
-static LARP_PLANE_RANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static LARP_TWIN_STRIPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static LARP_TWIN_VERSIONING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static LARP_SHADOW_PAD_ELIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 4] {
-    [
-        ("LARP_PLANE_RANGES", LARP_PLANE_RANGES.get().copied()),
-        ("LARP_TWIN_STRIPS", LARP_TWIN_STRIPS.get().copied()),
-        ("LARP_TWIN_VERSIONING", LARP_TWIN_VERSIONING.get().copied()),
-        ("LARP_SHADOW_PAD_ELIDE", LARP_SHADOW_PAD_ELIDE.get().copied()),
-    ]
 }

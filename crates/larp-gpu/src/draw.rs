@@ -30,146 +30,6 @@ use crate::tablefill::Described;
 
 mod water;
 
-// Sample direct dispatch recording without GPU waits or resource ownership.
-type DispatchKey = (&'static str, &'static str, std::sync::Arc<str>);
-#[derive(Default, Clone, Copy)]
-pub(crate) struct DispatchCpuStats {
-    pub(crate) count: u64,
-    pub(crate) total_ns: u64,
-    pub(crate) max_ns: u64,
-    pub(crate) failed: u64,
-}
-type DispatchMap = std::sync::Mutex<std::collections::BTreeMap<DispatchKey, DispatchCpuStats>>;
-static DISPATCH_CPU: std::sync::Mutex<Vec<std::sync::Arc<DispatchMap>>> = std::sync::Mutex::new(Vec::new());
-static DISPATCH_LOST: AtomicU64 = AtomicU64::new(0);
-static NEXT_SEED: AtomicU64 = AtomicU64::new(1);
-thread_local! {
-    static DISPATCH_SEQ: std::cell::Cell<u64> = std::cell::Cell::new(
-        NEXT_SEED.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15));
-    static DISPATCH_LOCAL: Option<std::sync::Arc<DispatchMap>> = {
-        let mut registry = DISPATCH_CPU.lock().unwrap_or_else(|e| e.into_inner());
-        if registry.len() >= 128 { None } else {
-            let map = std::sync::Arc::new(DispatchMap::default());
-            registry.push(map.clone());
-            Some(map)
-        }
-    };
-    static BIND_DETAIL_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BIND_DETAIL: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-fn dispatch_cpu_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_DISPATCH_CPU_PROFILE").as_deref() == Ok("1"))
-}
-struct DispatchCpu {
-    kind: &'static str,
-    shaders: std::sync::Arc<str>,
-    started: std::time::Instant,
-    previous: std::time::Instant,
-    success: bool,
-    phases: smallvec::SmallVec<[(&'static str, u64); 16]>,
-}
-impl DispatchCpu {
-    fn begin(mesh: bool) -> Option<Self> {
-        Self::begin_kind(if mesh { "mesh" } else { "compute" })
-    }
-    fn begin_kind(kind: &'static str) -> Option<Self> {
-        if !dispatch_cpu_enabled() || !crate::profile::advanced() ||
-            crate::profile::status() != Some("Recording") { return None; }
-        let seq = DISPATCH_SEQ.with(|seq| {
-            let mut n = seq.get();
-            n ^= n << 13;
-            n ^= n >> 7;
-            n ^= n << 17;
-            seq.set(n);
-            n
-        });
-        if seq % 16 != 0 { return None; }
-        let now = std::time::Instant::now();
-        Some(Self { kind, shaders: std::sync::Arc::from("unresolved"),
-            started: now, previous: now, success: false, phases: smallvec::SmallVec::new() })
-    }
-    fn identify(&mut self, p: &HostPipeline) {
-        if let Some(shaders) = crate::profile::Label::pipeline(p).shaders { self.shaders = shaders; }
-    }
-    fn phase(&mut self, name: &'static str) {
-        let now = std::time::Instant::now();
-        self.phases.push((name, (now - self.previous).as_nanos().min(u64::MAX as u128) as u64));
-        self.previous = now;
-    }
-    fn bind_detail(&mut self, f: impl FnOnce() -> bool) -> bool {
-        BIND_DETAIL.with_borrow_mut(|v| v.clear());
-        BIND_DETAIL_ACTIVE.set(true);
-        let ok = f();
-        BIND_DETAIL_ACTIVE.set(false);
-        BIND_DETAIL.with_borrow_mut(|v| self.phases.extend(v.drain(..)));
-        ok
-    }
-}
-impl Drop for DispatchCpu {
-    fn drop(&mut self) {
-        let total = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        self.phases.push(("total", total));
-        DISPATCH_LOCAL.with(|local| {
-            let Some(local) = local else {
-                DISPATCH_LOST.fetch_add(self.phases.len() as u64, Ordering::Relaxed);
-                return;
-            };
-            let Ok(mut map) = local.try_lock() else {
-                DISPATCH_LOST.fetch_add(self.phases.len() as u64, Ordering::Relaxed);
-                return;
-            };
-            for &(phase, ns) in &self.phases {
-                let key = (self.kind, phase, self.shaders.clone());
-                if map.len() >= 2048 && !map.contains_key(&key) {
-                    DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let stat = map.entry(key).or_default();
-                stat.count += 1;
-                stat.total_ns = stat.total_ns.saturating_add(ns);
-                stat.max_ns = stat.max_ns.max(ns);
-                stat.failed += u64::from(phase == "total" && !self.success);
-            }
-        });
-    }
-}
-// Timings are nested within bind, not additive to the enclosing duration.
-struct BindDetail(Option<std::time::Instant>);
-impl BindDetail {
-    fn begin() -> Self {
-        Self(BIND_DETAIL_ACTIVE.get().then(std::time::Instant::now))
-    }
-    fn phase(&mut self, name: &'static str) {
-        if let Some(previous) = self.0 {
-            let now = std::time::Instant::now();
-            BIND_DETAIL.with_borrow_mut(|v| v.push((name, (now - previous).as_nanos().min(u64::MAX as u128) as u64)));
-            self.0 = Some(now);
-        }
-    }
-}
-pub(crate) fn dispatch_cpu_snapshot() -> (bool, u64, Vec<(&'static str, &'static str, std::sync::Arc<str>, DispatchCpuStats)>) {
-    let mut merged = std::collections::BTreeMap::<DispatchKey, DispatchCpuStats>::new();
-    if dispatch_cpu_enabled() {
-        let registry = DISPATCH_CPU.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for shard in &registry {
-            // Export runs off the recording path; include every registered map.
-            if let Ok(map) = shard.lock() {
-                for (key, value) in map.iter() {
-                    let stat = merged.entry(key.clone()).or_default();
-                    stat.count += value.count;
-                    stat.total_ns = stat.total_ns.saturating_add(value.total_ns);
-                    stat.max_ns = stat.max_ns.max(value.max_ns);
-                    stat.failed += value.failed;
-                }
-            }
-        }
-    }
-    (dispatch_cpu_enabled(), DISPATCH_LOST.load(Ordering::Relaxed),
-        merged.into_iter().map(|((kind, phase, shaders), stat)| (kind, phase, shaders, stat)).collect())
-}
-
-
 /// A missing copy may have a defined fallback. A refused upload must
 /// instead drop the bind so the next draw can retry it.
 type Lookup<T> = Result<Option<T>, UploadUnavailable>;
@@ -474,7 +334,7 @@ fn array_adaptation_keeps_plane_and_lod_and_bundle_order() {
 }
 
 fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
-    if !crate::cardzones::times() {
+    if !crate::cardzones::draws_by_pipeline() {
         return;
     }
     if uav {
@@ -507,7 +367,7 @@ fn note_shape_mismatch(uav: bool, expected: u8, actual: u8) {
 
 #[inline]
 fn inc_promoted_more(idx: usize, n: u64) {
-    if crate::cardzones::times() {
+    if crate::cardzones::draws_by_pipeline() {
         PROMOTED_MORE_STATS[idx].fetch_add(n, Ordering::Relaxed);
     }
 }
@@ -518,14 +378,14 @@ const BUNDLE_SLOTS_AT_ONCE: u32 = 64;
 
 #[inline]
 fn inc_promoted_srv(idx: usize) {
-    if crate::cardzones::times() {
+    if crate::cardzones::draws_by_pipeline() {
         PROMOTED_SRV_STATS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[inline]
 fn inc_promoted_table_srv(idx: usize) {
-    if crate::cardzones::times() {
+    if crate::cardzones::draws_by_pipeline() {
         PROMOTED_TABLE_SRV_STATS[idx].fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -3962,7 +3822,6 @@ pub(crate) fn dispatched() -> u64 {
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
 fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Lookup<u64> {
-    let mut detail = BindDetail::begin();
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -3971,14 +3830,12 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
     let Some(shadow) = memo.find_ref(address, 1, Asker::RootCbv)? else {
         return Ok(None);
     };
-    detail.phase("root_cbv_lookup");
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh_root(list, address, len, ask, false);
-        detail.phase("root_cbv_aligned_refresh");
+        shadow.refresh(list, address, len, ask);
         return Ok(Some(gpu));
     }
     // Memory the GPU owns: from its host copy, on the card where the list
@@ -3987,7 +3844,6 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(shadow, address, len) {
             inc_card_constants(6);
-            detail.phase("root_cbv_card_constants");
             return Ok(Some(gpu));
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
@@ -3996,7 +3852,6 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Looku
         return Ok(None);
     };
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    detail.phase("root_cbv_scratch_fill");
     Ok(Some(gpu))
 }
 
@@ -4035,12 +3890,12 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
             crate::rootsize::used(false, address, size, len, left);
             crate::finals::view_bound(address as usize, len as usize);
         }
-        shadow.refresh_root(list, address, len, Ask::sized(Who::RootSrvSized, size), true);
+        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh_root(list, address, len, Ask::sizeless(Who::RootSrv), false);
+    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -5591,7 +5446,6 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let mut detail = BindDetail::begin();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -5602,7 +5456,7 @@ impl State {
             self.flush_replay(list);
         }
         if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark_pipeline(list, p);
+            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
@@ -5698,26 +5552,17 @@ impl State {
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        detail.phase("bind_host_state");
-        let requirements = || {
-            let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-                (false, false, false, false);
-            for s in &p.stages {
-                any_lists |= s.plan.lists;
-                any_promoted_srvs |= !s.promoted_srvs.is_empty();
-                any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                    || s.promoted_bundle.is_some()
-                    || !s.promoted_table_uavs.is_empty()
-                    || s.promoted_uav_bundle.is_some();
-                any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-            }
-            (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs)
-        };
-        static CACHE_REQUIREMENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs) =
-            if *CACHE_REQUIREMENTS.get_or_init(|| std::env::var("LARP_BIND_REQUIREMENTS_CACHE").as_deref() == Ok("1")) {
-                *p.bind_requirements.get_or_init(requirements)
-            } else { requirements() };
+        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
+            (false, false, false, false);
+        for s in &p.stages {
+            any_lists |= s.plan.lists;
+            any_promoted_srvs |= !s.promoted_srvs.is_empty();
+            any_promoted_views |= !s.promoted_table_srvs.is_empty()
+                || s.promoted_bundle.is_some()
+                || !s.promoted_table_uavs.is_empty()
+                || s.promoted_uav_bundle.is_some();
+            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
+        }
         let list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,
@@ -5763,7 +5608,6 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
         let pso_raw = p.pso.as_raw() as usize;
-        detail.phase("bind_context");
         let mut writes_buffers = false;
         for stage in &p.stages {
             let t = stage.translated();
@@ -5790,7 +5634,6 @@ impl State {
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
-            detail.phase("bind_stage_checks");
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
@@ -5821,7 +5664,6 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            detail.phase("bind_tables");
             let writes = t.stores;
             writes_buffers |= writes;
             // Title memory by address: what the shader finds it by.
@@ -5839,7 +5681,6 @@ impl State {
             } else {
                 None
             };
-            detail.phase("bind_memory");
             let has_promoted_views = !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
                 || !stage.promoted_table_uavs.is_empty()
@@ -6043,7 +5884,6 @@ impl State {
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
             }
-            detail.phase("bind_promoted_views");
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [0u32; 64];
@@ -6100,7 +5940,6 @@ impl State {
                 }
             }
             self.scratch.made = made;
-            detail.phase("bind_constants");
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -6203,7 +6042,6 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
-            detail.phase("bind_root_srvs_cbvs");
             if !stage.promoted_cbvs.is_empty() {
                 if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
@@ -6239,7 +6077,6 @@ impl State {
                     crate::descriptor::stage::moved(),
                 );
             }
-            detail.phase("bind_promoted_cbvs");
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -6288,7 +6125,6 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
-            detail.phase("bind_root_uavs");
         }
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
@@ -6386,7 +6222,6 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Lookup<u64> {
-        let mut detail = BindDetail::begin();
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -6410,9 +6245,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return Ok(None);
             };
-            detail.phase("root_srv_lookup");
             refresh_root_srv(list, s, address, size, s.left(address));
-            detail.phase(if size != 0 { "root_srv_exact" } else { "root_srv_unsized" });
             (s.gpu(address), s.offset(address))
         };
         Ok(match (biased, offset & 15) {
@@ -6903,7 +6736,6 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        let mut cpu = DispatchCpu::begin(false);
         self.rect_indirect_cache = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6937,21 +6769,16 @@ impl State {
             }
             return;
         };
-        if let Some(cpu) = &mut cpu { cpu.identify(p); cpu.phase("resolve"); }
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        let bound = if let Some(cpu) = &mut cpu {
-            cpu.bind_detail(|| self.bind(list, p, true))
-        } else { self.bind(list, p, true) };
-        if !bound {
+        if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if let Some(cpu) = &mut cpu { cpu.phase("bind"); }
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -6979,7 +6806,6 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
-        if let Some(cpu) = &mut cpu { cpu.phase("prepare_command"); }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -7004,7 +6830,6 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
-        if let Some(cpu) = &mut cpu { cpu.phase("record_command"); cpu.success = true; }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7788,7 +7613,6 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        let mut cpu = DispatchCpu::begin(true);
         self.rect_indirect_cache = None;
         if self.masked_out() {
             return;
@@ -7804,17 +7628,7 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = if let Some(cpu) = &mut cpu {
-            if let Some(p) = Self::direct_pipeline(self.pipeline as This, true) {
-                cpu.identify(p);
-                cpu.phase("resolve");
-                let ran = self.prepare_with(list, p, false,
-                    #[cfg(feature = "diagnostics")]
-                    PrepPath::Direct);
-                cpu.phase("prepare_mesh");
-                ran
-            } else { false }
-        } else { self.prepare_for(list, true).is_some() };
+        let ran = self.prepare_for(list, true).is_some();
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7829,7 +7643,6 @@ impl State {
             list.note_gpu_work();
             list.bump_indirect_epoch();
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
-            if let Some(cpu) = &mut cpu { cpu.phase("prepare_command"); }
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -7840,7 +7653,6 @@ impl State {
             inc_drawn();
         }
         self.queried(list, ran);
-        if let Some(cpu) = &mut cpu { cpu.phase("record_command"); cpu.success = ran; }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -8664,10 +8476,10 @@ impl State {
                 format!("promoted table on pipeline {:#x}", self.pipeline)
             });
         }
-
+        static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // Each slot already has the same list lifetime as an individual
         // promoted table. All readability/ownership work above still runs.
-        if all && *LARP_BUNDLE_RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS"))
+        if all && *RUNS.get_or_init(|| opt_flag("LARP_BUNDLE_RUNS"))
             && let Some(first) = contiguous_bundle(&slots)
         {
             self.bundle_scratch = slots;
@@ -8696,10 +8508,10 @@ impl State {
             // A shorter table may start in the middle of an earlier
             // immutable copy. Match the full heap/kind tag and every slot
             // (including holes). Bound the scan even after a busy list.
-
+            static SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let cached = self.bundle_cache.get(slots.as_slice()).copied().or_else(|| {
                 if count == 0 || self.bundle_cache.capacity() > 32
-                    || !*LARP_BUNDLE_SUBRANGES.get_or_init(|| opt_flag("LARP_BUNDLE_SUBRANGES"))
+                    || !*SUBRANGES.get_or_init(|| opt_flag("LARP_BUNDLE_SUBRANGES"))
                 {
                     return None;
                 }
@@ -8934,8 +8746,9 @@ impl State {
             return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
         }
 
+        static ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let adapt = |actual| matches!((base_shape, actual), (7, 2) | (0x47, 0x42))
-            && *LARP_ARRAY_VIEWS.get_or_init(|| opt_flag("LARP_ARRAY_VIEWS"));
+            && *ARRAYS.get_or_init(|| opt_flag("LARP_ARRAY_VIEWS"));
         // Fast path 2: staged descriptor in `HostHeap` (`stage::quick` 1-load check).
         if staged_here
             && let Some(q) = stage::quick(&r)
@@ -10975,7 +10788,6 @@ impl State {
         (kind, stride, max): (u32, u32, u32),
         records: crate::indirect::Records,
     ) -> bool {
-        let mut cpu = match kind { 2 => DispatchCpu::begin_kind("compute_indirect"), 10 => DispatchCpu::begin_kind("mesh_indirect"), _ => None };
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -11010,7 +10822,6 @@ impl State {
             }
             return false;
         };
-        if let Some(cpu) = &mut cpu { cpu.identify(p); cpu.phase("resolve"); }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed either by a zero-GS vertex replacement
@@ -11198,7 +11009,6 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
-        if let Some(cpu) = &mut cpu { cpu.phase("prepare_arguments"); }
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
                 list,
@@ -11207,10 +11017,9 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => if let Some(cpu) = &mut cpu { cpu.bind_detail(|| self.bind(list, p, true)) } else { self.bind(list, p, true) },
+            DISPATCH => self.bind(list, p, true),
             _ => false,
         };
-        if let Some(cpu) = &mut cpu { cpu.phase("bind"); }
         if !ran {
             // Graphics failures were already counted inside prepare_with.
             #[cfg(feature = "diagnostics")]
@@ -11258,7 +11067,6 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
-        if let Some(cpu) = &mut cpu { cpu.phase("prepare_command"); }
         let signature = &self.last_sig.2.as_ref().unwrap().0;
         if let Some((param, dword)) = parts {
             unsafe {
@@ -11293,7 +11101,6 @@ impl State {
         } else {
             inc_drawn();
         }
-        if let Some(cpu) = &mut cpu { cpu.phase("record_command"); cpu.success = true; }
         true
     }
 }
@@ -13915,18 +13722,6 @@ mod lasts_tests {
         assert_matches_owe(&built);
         assert!(built.owes(5));
     }
-}
-
-static LARP_BUNDLE_RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static LARP_BUNDLE_SUBRANGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static LARP_ARRAY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-pub(crate) fn profile_flags() -> [(&'static str, Option<bool>); 3] {
-    [
-        ("LARP_BUNDLE_RUNS", LARP_BUNDLE_RUNS.get().copied()),
-        ("LARP_BUNDLE_SUBRANGES", LARP_BUNDLE_SUBRANGES.get().copied()),
-        ("LARP_ARRAY_VIEWS", LARP_ARRAY_VIEWS.get().copied()),
-    ]
 }
 
 #[cfg(test)]

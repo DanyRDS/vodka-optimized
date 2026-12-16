@@ -89,13 +89,21 @@ jobs:
           key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             ${{ steps.tools.outputs.cache }}-
-      - name: Test urban memory and lookup policies (standalone Rust)
+      - name: Verify clean upstream renderer and HLE source trees
         run: |
-          $testExe = Join-Path $env:RUNNER_TEMP 'urban-policy-tests.exe'
-          rustc --edition=2024 --test crates/larp-gpu/src/urban_policy.rs -o $testExe
-          if ($LASTEXITCODE -ne 0) { throw 'Urban policy test compilation failed.' }
-          & $testExe
-          if ($LASTEXITCODE -ne 0) { throw 'Urban policy tests failed.' }
+          $expected = @{
+            'crates/larp-gpu' = '31925792f39c1aeaa58860f0cb09abb7faabc150'
+            'crates/larp-hle' = 'caaa672bc925e5a23d1a6b63862f64cac4cde432'
+            'crates/larp-shader' = 'e4aeb1e3576ecd2cdeb1f1b9f65a78994be1b490'
+            'shaders' = '1f490dd148d450e44c67afd7406a0cc57228558f'
+            'apps/larp/src/run.rs' = 'dfafdd863e8adadd606f75467a21a61f8e187657'
+          }
+          foreach ($path in $expected.Keys) {
+            $actual = (git rev-parse "HEAD:$path").Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected[$path]) {
+              throw "Clean baseline mismatch: $path ($actual)"
+            }
+          }
       - name: Build and verify the portable package
         id: package
         env:

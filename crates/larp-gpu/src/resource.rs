@@ -17,7 +17,6 @@ use crate::object::{
 };
 
 mod texture_at_cache;
-pub(crate) use texture_at_cache::observed as profile_texture_at_cache;
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [

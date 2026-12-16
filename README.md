@@ -1,6 +1,6 @@
 # VODKA Optimized
 
-VODKA Optimized is a performance-focused fork of VODKA 0.7.5. See [upgrading to 0.7.5](docs/updating-to-0.7.5.md).
+VODKA Optimized PR22 is a clean control build of VODKA 0.7.6 with Optimized launcher and packaging infrastructure. The renderer, HLE, shader translator and replacements match the upstream release exactly. Use CapFrameX for benchmarks; the Optimized in-game recorder and experimental optimizations are retained in PR21, not in this build. See [clean baseline and comparison plan](docs/clean-baseline-0.7.6.md).
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

@@ -24,23 +24,11 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
-static MIN: OnceLock<u64> = OnceLock::new();
-static MODE: OnceLock<u8> = OnceLock::new();
-static PARTS: OnceLock<usize> = OnceLock::new();
-
-pub(crate) fn profile_settings() -> (Option<&'static str>, Option<u64>, Option<u64>) {
-    let mode = MODE.get().map(|&mode| match mode {
-        OFF => "off",
-        REPORT => "report",
-        _ => "live",
-    });
-    (mode, PARTS.get().map(|&parts| parts as u64), MIN.get().copied())
-}
-
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
 /// Defaults to 512 on <=16T CPUs to avoid over-splitting into 10-12 submits/frame
 /// while CPU-bound, and 256 on larger CPUs (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
 fn min_weight() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
             .ok()
@@ -57,6 +45,7 @@ const MAX_TRIES: usize = 4;
 
 /// The switch's value, read once.
 fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "0" | "off" => OFF,
@@ -93,6 +82,7 @@ fn name(m: u8) -> &'static str {
 /// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
 /// still overlapping GPU work) and 3 on >12T CPUs.
 fn parts() -> usize {
+    static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
         let default = if crate::host::effective_frame_threads() <= 12 {
             2usize
@@ -539,7 +529,6 @@ impl Drop for Clear {
 /// once, sent ahead ([`super::late`]): `false` with the switch off (the
 /// caller sends them as before), else they are sent here.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
-    let _zone = larp_tracy::zone!("submit preparation: grouping and early sends");
     let m = mode();
     if m == OFF {
         return false;

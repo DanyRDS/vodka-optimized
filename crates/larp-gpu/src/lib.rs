@@ -16,7 +16,6 @@
 //! `present` (swap chain).
 
 mod submitzones;
-pub mod profile;
 mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -99,7 +98,6 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod perf_flags;
-mod urban_policy;
 pub mod pipeline;
 mod primitive;
 pub mod query;
