@@ -178,12 +178,8 @@ fn standing_object_key(key: u64) -> bool {
     generation != 0 && generation >> 30 == 0
 }
 
-fn standing_mode(raw: Option<&str>) -> u8 {
-    match raw.map(str::trim) {
-        Some("audit") => 1,
-        Some("1" | "on") => 2,
-        _ => 0,
-    }
+fn standing_mode(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("audit" | "1" | "on"))
 }
 
 // Track exact keys from resource destruction, never the ownerless view
@@ -205,51 +201,68 @@ impl StandingReleased {
 static STANDING_RELEASED: std::sync::LazyLock<Mutex<StandingReleased>> =
     std::sync::LazyLock::new(|| Mutex::new(StandingReleased::default()));
 
-fn standing_sweep_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+fn standing_sweep_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = standing_mode(std::env::var("LARP_SWEEP_STALE_KEPT").ok().as_deref());
-        if mode != 0 { tracing::info!(mode, "standing descriptor experiment enabled (1=audit, 2=reclaim)"); }
-        mode
+        let raw = std::env::var("LARP_SWEEP_STALE_KEPT").ok();
+        let on = standing_mode(raw.as_deref());
+        if matches!(raw.as_deref().map(str::trim), Some("1" | "on")) {
+            tracing::warn!("standing descriptor reclaim disabled: legacy flag runs audit only");
+        }
+        if on { tracing::info!("standing descriptor audit enabled; no descriptor mutation"); }
+        on
     })
 }
-pub(crate) fn standing_sweep_enabled() -> bool { standing_sweep_mode() != 0 }
-fn standing_was_released(key: u64) -> bool {
-    STANDING_RELEASED.lock().unwrap_or_else(|e| e.into_inner()).keys.contains(&key)
-}
+pub(crate) fn standing_sweep_enabled() -> bool { standing_sweep_mode() }
 
-/// At an existing idle submission boundary, at most one bounded pass per
-/// title frame. No GPU wait is introduced. Audit reports observations, not
-/// unique resources or bytes; multiple slots may retain the same resource.
+/// Global budget for the read-only audit: one heap per frame, round-robin,
+/// at most 4096 slots and a cooperative 250 us deadline. No waiting for
+/// a registry/slot/history lock and no descriptor or resource mutation.
+/// The history is read in small batches; counts are observations only.
 pub(crate) fn sweep_standing_idle() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::TryLockError;
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    static TOTAL: Mutex<[u64; 5]> = Mutex::new([0; 5]);
-    let mode = standing_sweep_mode();
-    if mode == 0 { return; }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // scanned, candidate observations, busy, passes, cumulative us, max us
+    static TOTAL: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+    if !standing_sweep_mode() { return; }
     let frame = crate::frame::current();
     if LAST.swap(frame, Relaxed) == frame { return; }
-    let heaps: Vec<_> = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner())
-        .iter().filter_map(|(start, heap)| Some((*start, heap.upgrade()?))).collect();
-    let Some(step) = increment(VIEWS_KIND) else { return };
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_micros(250);
+    let heap = {
+        let heaps = match VIEW_HEAPS.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if heaps.is_empty() { return; }
+        let index = NEXT.fetch_add(1, Relaxed) % heaps.len() as u64;
+        heaps[index as usize].1.upgrade()
+    };
+    let Some(heap) = heap else { return };
+    let stats = heap.audit_standing(deadline);
+    let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     let mut total = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
-    for (start, heap) in heaps {
-        let stats = heap.sweep_standing(start, u64::from(step), mode == 2);
-        for (sum, count) in total[..4].iter_mut().zip(stats) { *sum = sum.saturating_add(count); }
-    }
-    total[4] += 1;
-    if total[4] == 1 || total[4] % 300 == 0 {
-        tracing::info!(mode, frame, passes = total[4], scanned = total[0], eligible_observations = total[1], cleared_slots = total[2], busy_stripes = total[3], "standing descriptor sweep (cumulative)");
+    for (sum, count) in total[..3].iter_mut().zip(stats) { *sum = sum.saturating_add(count); }
+    total[3] = total[3].saturating_add(1);
+    total[4] = total[4].saturating_add(us);
+    total[5] = total[5].max(us);
+    if total[3] == 1 || total[3] % 300 == 0 {
+        tracing::info!(frame, passes = total[3], scanned = total[0], candidate_observations = total[1], busy = total[2], cleared_slots = 0, total_us = total[4], max_us = total[5], "standing descriptor audit (cumulative; candidates not proven safe)");
     }
 }
 
 #[test]
 fn pr23_standing_sweep_policy() {
-    assert_eq!(standing_mode(None), 0);
-    assert_eq!(standing_mode(Some("0")), 0);
-    assert_eq!(standing_mode(Some("audit")), 1);
-    assert_eq!(standing_mode(Some("1")), 2);
-    assert_eq!(standing_mode(Some("unknown")), 0);
+    assert!(!standing_mode(None));
+    assert!(!standing_mode(Some("0")));
+    assert!(standing_mode(Some("audit")));
+    // Legacy reclaim switches can only request a read-only audit.
+    assert!(standing_mode(Some("1")));
+    assert!(standing_mode(Some("on")));
+    assert!(!standing_mode(Some("unknown")));
     assert!(!standing_object_key(0));
     assert!(!standing_object_key(u32::MAX as u64));
     assert!(standing_object_key(1u64 << 32));

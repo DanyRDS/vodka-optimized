@@ -93,7 +93,7 @@ jobs:
         run: |
           $expected = @{
             # PR23: four reviewed experimental lifetime/kept-mip source files.
-            'crates/larp-gpu' = '8a9c752497205f359ed992bbb17afaea5e7a05c1'
+            'crates/larp-gpu' = 'd60c2dfdae9981241dc4778ff853d05386a9a724'
             'crates/larp-hle' = 'caaa672bc925e5a23d1a6b63862f64cac4cde432'
             'crates/larp-shader' = 'e4aeb1e3576ecd2cdeb1f1b9f65a78994be1b490'
             'shaders' = '1f490dd148d450e44c67afd7406a0cc57228558f'

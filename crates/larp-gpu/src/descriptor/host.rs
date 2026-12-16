@@ -1817,37 +1817,51 @@ impl HostHeap {
         cleared
     }
 
-    /// Experimental: examine only published, expired ordinary object keys.
-    /// Caller owns the submission lock and has no flights in the air. Do not
-    /// touch registry holds, dynamic/address-only views, buffers, other view
-    /// shapes or AMD's distinct descriptor layout. Never dereference title memory.
-    pub(super) fn sweep_standing(&self, start: u64, step: u64, reclaim: bool) -> [u64; 4] {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
-        let mut stats = [0; 4]; // scanned, eligible observations, cleared slots, busy stripes
+    /// Read-only audit. A released key and a retained 2D SRV are evidence
+    /// of a possible retention, not proof that the title cannot read it.
+    /// In particular, command lists recorded but not submitted can name it.
+    /// No registry lookup or mutation; no COM calls or blocking locks.
+    pub(super) fn audit_standing(&self, deadline: std::time::Instant) -> [u64; 3] {
+        use std::sync::{TryLockError, atomic::Ordering::{Acquire, Relaxed}};
+        let mut stats = [0; 3]; // scanned, candidate observations, busy
         if self.sampler || self.amd || self.count == 0 { return stats; }
         let mut cursor = self.stale_cursor.load(Relaxed) % self.count;
         let limit = self.count.div_ceil(64).clamp(1, 4096);
-        for _ in 0..limit {
-            let index = cursor;
-            cursor = if cursor + 1 == self.count { 0 } else { cursor + 1 };
-            stats[0] += 1;
-            let key = self.made_ready[index as usize].load(Acquire);
-            if !super::standing_object_key(key) || !super::standing_was_released(key) { continue; }
-            let Some(mut made) = self.made.try_lock(index) else { stats[3] += 1; continue; };
-            if made.get() != key || self.made_ready[index as usize].load(Acquire) != key
-                || self.mirrored_buffer(index) || self.slot_shape(index) != 2
-                || view_at(key as u32, (key >> 32) as u32).is_some()
-                || !self.keeps(index)
-                || !crate::texevents::linger_over(start + step * u64::from(index))
-            { continue; }
-            stats[1] += 1;
-            if reclaim {
-                // Reuse the same invalidation and deferred retirement as the
-                // upstream alias reset. This does not prove the title never
-                // reads an expired slot again; leave disabled by default.
-                self.clear_stale(&mut made, index);
-                stats[2] += 1;
-                if stats[2] == 16 { break; }
+        while stats[0] < u64::from(limit) && std::time::Instant::now() < deadline {
+            let mut candidates = [(0u32, 0u64); 64];
+            let mut n = 0;
+            {
+                let history = match super::STANDING_RELEASED.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(TryLockError::WouldBlock) => { stats[2] += 1; break; }
+                };
+                let count = (u64::from(limit) - stats[0]).min(64);
+                for _ in 0..count {
+                    let index = cursor;
+                    cursor = if cursor + 1 == self.count { 0 } else { cursor + 1 };
+                    stats[0] += 1;
+                    let key = self.made_ready[index as usize].load(Acquire);
+                    if super::standing_object_key(key) && history.keys.contains(&key) {
+                        candidates[n] = (index, key);
+                        n += 1;
+                    }
+                }
+            }
+            // History lock released before taking any slot lock.
+            for &(index, key) in &candidates[..n] {
+                if std::time::Instant::now() >= deadline { break; }
+                let Some(made) = self.made.try_lock(index) else { stats[2] += 1; continue; };
+                if made.get() != key || self.made_ready[index as usize].load(Acquire) != key
+                    || self.mirrored_buffer(index) || self.slot_shape(index) != 2
+                { continue; }
+                let Some(slot) = self.kept.get(index as usize) else { continue };
+                let kept = match slot.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(TryLockError::WouldBlock) => { stats[2] += 1; continue; }
+                };
+                if kept.is_some() { stats[1] += 1; }
             }
         }
         self.stale_cursor.store(cursor, Relaxed);
