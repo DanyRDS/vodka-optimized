@@ -42,8 +42,12 @@ pub(crate) struct DispatchCpuStats {
 static DISPATCH_CPU: [std::sync::Mutex<std::collections::BTreeMap<DispatchKey, DispatchCpuStats>>; 16] =
     [const { std::sync::Mutex::new(std::collections::BTreeMap::new()) }; 16];
 static DISPATCH_LOST: AtomicU64 = AtomicU64::new(0);
+static NEXT_DISPATCH_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 thread_local! {
     static DISPATCH_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DISPATCH_SHARD: usize = NEXT_DISPATCH_SHARD.fetch_add(1, Ordering::Relaxed) % DISPATCH_CPU.len();
+    static BIND_DETAIL_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BIND_DETAIL: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 fn dispatch_cpu_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -56,6 +60,7 @@ struct DispatchCpu {
     started: std::time::Instant,
     previous: std::time::Instant,
     success: bool,
+    phases: smallvec::SmallVec<[(&'static str, u64); 16]>,
 }
 impl DispatchCpu {
     fn begin(mesh: bool) -> Option<Self> {
@@ -68,37 +73,60 @@ impl DispatchCpu {
         });
         if seq % 16 != 0 { return None; }
         let now = std::time::Instant::now();
-        Some(Self { mesh, shard: ((seq / 16) % 16) as usize, shaders: std::sync::Arc::from("unresolved"),
-            started: now, previous: now, success: false })
+        Some(Self { mesh, shard: DISPATCH_SHARD.with(|s| *s), shaders: std::sync::Arc::from("unresolved"),
+            started: now, previous: now, success: false, phases: smallvec::SmallVec::new() })
     }
     fn identify(&mut self, p: &HostPipeline) {
         if let Some(shaders) = crate::profile::Label::pipeline(p).shaders { self.shaders = shaders; }
     }
-    fn record(&self, phase: &'static str, ns: u64, failed: bool) {
-        let Ok(mut map) = DISPATCH_CPU[self.shard].try_lock() else {
-            DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let key = (self.mesh, phase, self.shaders.clone());
-        if map.len() >= 2048 && !map.contains_key(&key) {
-            DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let stat = map.entry(key).or_default();
-        stat.count += 1;
-        stat.total_ns = stat.total_ns.saturating_add(ns);
-        stat.max_ns = stat.max_ns.max(ns);
-        stat.failed += u64::from(failed);
-    }
     fn phase(&mut self, name: &'static str) {
         let now = std::time::Instant::now();
-        self.record(name, (now - self.previous).as_nanos().min(u64::MAX as u128) as u64, false);
-        self.previous = std::time::Instant::now();
+        self.phases.push((name, (now - self.previous).as_nanos().min(u64::MAX as u128) as u64));
+        self.previous = now;
+    }
+    fn bind_detail(&mut self, f: impl FnOnce() -> bool) -> bool {
+        BIND_DETAIL.with_borrow_mut(|v| v.clear());
+        BIND_DETAIL_ACTIVE.set(true);
+        let ok = f();
+        BIND_DETAIL_ACTIVE.set(false);
+        BIND_DETAIL.with_borrow_mut(|v| self.phases.extend(v.drain(..)));
+        ok
     }
 }
 impl Drop for DispatchCpu {
     fn drop(&mut self) {
-        self.record("total", self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64, !self.success);
+        let total = self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.phases.push(("total", total));
+        let Ok(mut map) = DISPATCH_CPU[self.shard].try_lock() else {
+            DISPATCH_LOST.fetch_add(self.phases.len() as u64, Ordering::Relaxed);
+            return;
+        };
+        for &(phase, ns) in &self.phases {
+            let key = (self.mesh, phase, self.shaders.clone());
+            if map.len() >= 2048 && !map.contains_key(&key) {
+                DISPATCH_LOST.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let stat = map.entry(key).or_default();
+            stat.count += 1;
+            stat.total_ns = stat.total_ns.saturating_add(ns);
+            stat.max_ns = stat.max_ns.max(ns);
+            stat.failed += u64::from(phase == "total" && !self.success);
+        }
+    }
+}
+// Timings are nested within bind, not additive to the enclosing duration.
+struct BindDetail(Option<std::time::Instant>);
+impl BindDetail {
+    fn begin() -> Self {
+        Self(BIND_DETAIL_ACTIVE.get().then(std::time::Instant::now))
+    }
+    fn phase(&mut self, name: &'static str) {
+        if let Some(previous) = self.0 {
+            let now = std::time::Instant::now();
+            BIND_DETAIL.with_borrow_mut(|v| v.push((name, (now - previous).as_nanos().min(u64::MAX as u128) as u64)));
+            self.0 = Some(now);
+        }
     }
 }
 pub(crate) fn dispatch_cpu_snapshot() -> (bool, u64, Vec<(bool, &'static str, std::sync::Arc<str>, DispatchCpuStats)>) {
@@ -5338,6 +5366,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let mut detail = BindDetail::begin();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -5444,17 +5473,26 @@ impl State {
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
-            (false, false, false, false);
-        for s in &p.stages {
-            any_lists |= s.plan.lists;
-            any_promoted_srvs |= !s.promoted_srvs.is_empty();
-            any_promoted_views |= !s.promoted_table_srvs.is_empty()
-                || s.promoted_bundle.is_some()
-                || !s.promoted_table_uavs.is_empty()
-                || s.promoted_uav_bundle.is_some();
-            any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
-        }
+        detail.phase("bind_host_state");
+        let requirements = || {
+            let (mut any_lists, mut any_promoted_srvs, mut any_promoted_views, mut any_promoted_cbvs) =
+                (false, false, false, false);
+            for s in &p.stages {
+                any_lists |= s.plan.lists;
+                any_promoted_srvs |= !s.promoted_srvs.is_empty();
+                any_promoted_views |= !s.promoted_table_srvs.is_empty()
+                    || s.promoted_bundle.is_some()
+                    || !s.promoted_table_uavs.is_empty()
+                    || s.promoted_uav_bundle.is_some();
+                any_promoted_cbvs |= !s.promoted_cbvs.is_empty();
+            }
+            (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs)
+        };
+        static CACHE_REQUIREMENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let (any_lists, any_promoted_srvs, any_promoted_views, any_promoted_cbvs) =
+            if *CACHE_REQUIREMENTS.get_or_init(|| std::env::var("LARP_BIND_REQUIREMENTS_CACHE").as_deref() == Ok("1")) {
+                *p.bind_requirements.get_or_init(requirements)
+            } else { requirements() };
         let list_ctx = if any_lists || any_promoted_views {
             match self.heaps[0] {
                 0 => None,
@@ -5500,6 +5538,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
         let pso_raw = p.pso.as_raw() as usize;
+        detail.phase("bind_context");
         let mut writes_buffers = false;
         for stage in &p.stages {
             let t = stage.translated();
@@ -5526,6 +5565,7 @@ impl State {
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
+            detail.phase("bind_stage_checks");
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
@@ -5556,6 +5596,7 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
+            detail.phase("bind_tables");
             let writes = t.stores;
             writes_buffers |= writes;
             // Title memory by address: what the shader finds it by.
@@ -5573,6 +5614,7 @@ impl State {
             } else {
                 None
             };
+            detail.phase("bind_memory");
             let has_promoted_views = !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
                 || !stage.promoted_table_uavs.is_empty()
@@ -5803,6 +5845,7 @@ impl State {
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
             }
+            detail.phase("bind_promoted_views");
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [0u32; 64];
@@ -5859,6 +5902,7 @@ impl State {
                 }
             }
             self.scratch.made = made;
+            detail.phase("bind_constants");
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -5961,6 +6005,7 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            detail.phase("bind_root_srvs_cbvs");
             if !stage.promoted_cbvs.is_empty() {
                 if let Some((set_idx, way_idx)) = cached_promoted_slot {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
@@ -6007,6 +6052,7 @@ impl State {
                     args,
                 });
             }
+            detail.phase("bind_promoted_cbvs");
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -6055,6 +6101,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            detail.phase("bind_root_uavs");
         }
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
@@ -6705,7 +6752,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        let bound = if let Some(cpu) = &mut cpu {
+            cpu.bind_detail(|| self.bind(list, p, true))
+        } else { self.bind(list, p, true) };
+        if !bound {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
             DROPPED.fetch_add(1, Ordering::Relaxed);
