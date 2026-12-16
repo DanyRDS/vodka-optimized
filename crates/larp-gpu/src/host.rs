@@ -4778,6 +4778,12 @@ pub(crate) struct DeferredRefreshBatch<'a> {
     held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
 }
 
+static ROOT_REFRESH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ROOT_REFRESH_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn root_refresh_stats() -> (u64, u64) {
+    (ROOT_REFRESH_HITS.load(Ordering::Relaxed), ROOT_REFRESH_MISSES.load(Ordering::Relaxed))
+}
+
 impl DeferredRefreshBatch<'_> {
     #[inline]
     pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
@@ -12734,6 +12740,7 @@ impl HostList {
             let mut deferred = self.deferred();
             let had_held = !deferred.copies_held.is_empty();
             deferred.clear();
+            self.refresh_epoch.fetch_add(1, Ordering::Release);
             if had_held {
                 for held in &self.held_lately {
                     held.store(0, Ordering::Relaxed);
@@ -13479,7 +13486,7 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -13705,6 +13712,37 @@ impl HostList {
         let mut deferred = self.deferred();
         let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
         f(&mut batch);
+    }
+
+    /// Root-only fast path for a refresh already registered on this recording.
+    /// A hit is a witness of membership in Deferred::refreshed, not a cache
+    /// of buffer contents. The existing Step retains the shadow.
+    pub(crate) fn defer_root_refresh(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize, len: usize, ask: Ask, exact: bool) {
+        type Key = (usize, usize, usize);
+        thread_local! {
+            static RECENT: std::cell::RefCell<((u64, u64), [Option<Key>; 32])> =
+                const { std::cell::RefCell::new(((0, 0), [None; 32])) };
+        }
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | if exact { 1 << 63 } else { 0 });
+        let slot = ((key.0 >> 4) ^ (key.1 >> 4) ^ key.2 ^ (key.2 >> 32)) & 31;
+        let epoch = (self.id(), self.refresh_epoch.load(Ordering::Acquire));
+        let hit = RECENT.with_borrow(|c| c.0 == epoch && c.1[slot] == Some(key));
+        if hit {
+            ROOT_REFRESH_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut deferred = self.deferred();
+        let epoch = (self.id(), self.refresh_epoch.load(Ordering::Acquire));
+        if deferred.refreshed.insert(key) {
+            deferred.copies.push(if exact { Step::Exact(shadow.clone(), address, len, ask) }
+                else { Step::Refresh(shadow.clone(), address, len, ask) });
+        }
+        RECENT.with_borrow_mut(|c| {
+            if c.0 != epoch { *c = (epoch, [None; 32]); }
+            c.1[slot] = Some(key);
+        });
+        ROOT_REFRESH_MISSES.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -14305,7 +14343,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
-        self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+        self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.

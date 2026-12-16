@@ -224,11 +224,16 @@ impl Session {
         if dispatches.is_empty() {
             writeln!(dispatch_cpu, ",,,0,0,0,0,{},{}", u8::from(enabled), lost)?;
         }
-        for (mesh, phase, shaders, stat) in dispatches {
-            writeln!(dispatch_cpu, "{},{},{},{},{},{},{},{},{}", if mesh { "mesh" } else { "compute" },
+        for (kind, phase, shaders, stat) in dispatches {
+            writeln!(dispatch_cpu, "{},{},{},{},{},{},{},{},{}", kind,
                 phase, csv(&shaders), stat.count, stat.total_ns, stat.max_ns, stat.failed, u8::from(enabled), lost)?;
         }
         dispatch_cpu.flush()?;
+        let (hits, misses) = crate::host::root_refresh_stats();
+        let mut root_refresh = output("root-refresh.csv")?;
+        writeln!(root_refresh, "metric,value")?;
+        writeln!(root_refresh, "hits,{hits}\nmisses,{misses}")?;
+        root_refresh.flush()?;
         let mut cpu = output("cpu-timing.csv")?;
         let mut memory = output("memory.csv")?;
         let mut rt_memory = output("rt-memory.csv")?;

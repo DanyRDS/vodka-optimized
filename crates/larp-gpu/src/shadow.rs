@@ -2294,6 +2294,21 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
+    /// Same root refresh semantics, with an optional positive-witness cache for
+    /// non-owned deferred requests. Owned buffers must still note open writes.
+    pub(crate) fn refresh_root(self: &Arc<Self>, list: &HostList, address: u64, len: u64,
+        ask: crate::askwhy::Ask, exact: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("LARP_ROOT_REFRESH_CACHE").as_deref() == Ok("1")) || self.owned {
+            if exact { self.refresh_exact(list, address, len, ask); }
+            else { self.refresh(list, address, len, ask); }
+            return;
+        }
+        self.place.asked(ask.who());
+        let len = len.min(self.start + self.len - address);
+        list.defer_root_refresh(self, address as usize, len as usize, ask, exact);
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,
