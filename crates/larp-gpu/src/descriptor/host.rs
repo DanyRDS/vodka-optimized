@@ -48,6 +48,8 @@ pub(crate) struct HostHeap {
     /// Cleared to 0 under `made` lock before mutating a slot and stored with
     /// `Release` only after the D3D12 descriptor and `kept` state are committed.
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
+    // Cursor for the opt-in standing-slot experiment; only advanced at idle submissions.
+    stale_cursor: std::sync::atomic::AtomicU32,
     /// RAM copy of the write-combined strides and membership of the buffer set.
     mirror: Option<Box<crate::renderopt::Mirror>>,
     /// Sampler keys published only after the corresponding host slot is made.
@@ -852,6 +854,7 @@ impl HostHeap {
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            stale_cursor: std::sync::atomic::AtomicU32::new(0),
             mirror: (!sampler).then(|| {
                 let words = if strides.is_some() {
                     count.min(larp_shader::emit::SLOT_STRIDES_COUNT) as usize
@@ -1812,6 +1815,57 @@ impl HostHeap {
             }
         }
         cleared
+    }
+
+    /// Read-only audit. A released key and a retained 2D SRV are evidence
+    /// of a possible retention, not proof that the title cannot read it.
+    /// In particular, command lists recorded but not submitted can name it.
+    /// No registry lookup or mutation; no COM calls or blocking locks.
+    pub(super) fn audit_standing(&self, deadline: std::time::Instant) -> [u64; 3] {
+        use std::sync::{TryLockError, atomic::Ordering::{Acquire, Relaxed}};
+        let mut stats = [0; 3]; // scanned, candidate observations, busy
+        if self.sampler || self.amd || self.count == 0 { return stats; }
+        let mut cursor = self.stale_cursor.load(Relaxed) % self.count;
+        let limit = self.count.div_ceil(64).clamp(1, 4096);
+        while stats[0] < u64::from(limit) && std::time::Instant::now() < deadline {
+            let mut candidates = [(0u32, 0u64); 64];
+            let mut n = 0;
+            {
+                let history = match super::STANDING_RELEASED.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(TryLockError::WouldBlock) => { stats[2] += 1; break; }
+                };
+                let count = (u64::from(limit) - stats[0]).min(64);
+                for _ in 0..count {
+                    let index = cursor;
+                    cursor = if cursor + 1 == self.count { 0 } else { cursor + 1 };
+                    stats[0] += 1;
+                    let key = self.made_ready[index as usize].load(Acquire);
+                    if super::standing_object_key(key) && history.keys.contains(&key) {
+                        candidates[n] = (index, key);
+                        n += 1;
+                    }
+                }
+            }
+            // History lock released before taking any slot lock.
+            for &(index, key) in &candidates[..n] {
+                if std::time::Instant::now() >= deadline { break; }
+                let Some(made) = self.made.try_lock(index) else { stats[2] += 1; continue; };
+                if made.get() != key || self.made_ready[index as usize].load(Acquire) != key
+                    || self.mirrored_buffer(index) || self.slot_shape(index) != 2
+                { continue; }
+                let Some(slot) = self.kept.get(index as usize) else { continue };
+                let kept = match slot.try_lock() {
+                    Ok(g) => g,
+                    Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(TryLockError::WouldBlock) => { stats[2] += 1; continue; }
+                };
+                if kept.is_some() { stats[1] += 1; }
+            }
+        }
+        self.stale_cursor.store(cursor, Relaxed);
+        stats
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.

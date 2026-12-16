@@ -2455,6 +2455,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// PR23: hysteresis state for the opt-in unused texture cache policy.
+    pressure_kept: bool,
 }
 
 #[test]
@@ -2579,11 +2581,22 @@ impl Store {
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
+            self.pressure_kept = false;
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let old_pressure = self.pressure_kept;
+        (self.limit, self.pressure_kept) = pressure_kept_limit(
+            f.target(), kept_cap(), f.budget, f.used, pressure_kept_enabled(), old_pressure,
+        );
+        let before = self.kept_bytes;
         self.trim_to_limit(frame);
+        if old_pressure != self.pressure_kept {
+            tracing::info!(active = self.pressure_kept, budget = f.budget, used = f.used,
+                target = f.target(), limit = self.limit, kept_before = before,
+                kept_after = self.kept_bytes, cache_bytes_dropped = before.saturating_sub(self.kept_bytes),
+                "PR23 unused mip cache pressure transition (cache bytes, not freed VRAM)");
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -2650,6 +2663,42 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+// Independent opt-in: lower only the cache of unused textures on small
+// effective budgets. Enter within 256 MiB of target; leave only with more
+// than 512 MiB of headroom. Explicit caps and missing budgets win.
+fn pressure_kept_limit(target: u64, cap: Option<u64>, budget: u64, used: u64, enabled: bool, was_active: bool) -> (u64, bool) {
+    let normal = kept_limit(target, cap);
+    if !enabled || cap.is_some() || budget == 0 || budget >= (10u64 << 30) {
+        return (normal, false);
+    }
+    let headroom = if was_active { 512u64 << 20 } else { 256u64 << 20 };
+    let active = used.saturating_add(headroom) >= target;
+    (if active { normal.min(64 << 20) } else { normal }, active)
+}
+
+fn pressure_kept_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PRESSURE_KEPT_MIPS").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
+#[test]
+fn pr23_pressure_kept_mips_preserves_explicit_cap() {
+    let target = 6u64 << 30;
+    let budget = 7u64 << 30;
+    let normal = kept_limit(target, None);
+    let low = (64 << 20, true);
+    assert_eq!(pressure_kept_limit(target, None, budget, target, false, true), (normal, false));
+    assert_eq!(pressure_kept_limit(target, None, budget, target - (256 << 20) - 1, true, false), (normal, false));
+    assert_eq!(pressure_kept_limit(target, None, budget, target - (256 << 20), true, false), low);
+    assert_eq!(pressure_kept_limit(target, None, budget, target - (400 << 20), true, true), low);
+    assert_eq!(pressure_kept_limit(target, None, budget, target - (512 << 20), true, true), low);
+    assert_eq!(pressure_kept_limit(target, None, budget, target - (512 << 20) - 1, true, true), (normal, false));
+    assert_eq!(pressure_kept_limit(target, Some(128 << 20), budget, target, true, true), (128 << 20, false));
+    assert_eq!(pressure_kept_limit(target, None, 10 << 30, target, true, true), (normal, false));
+    assert_eq!(pressure_kept_limit(target, None, 0, target, true, true), (normal, false));
+    assert_eq!(pressure_kept_limit(target, None, budget, u64::MAX, true, false), low);
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.

@@ -171,6 +171,112 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
 }
 
+// The high two bits select inline constant/placed/mip records; generation
+// zero is never an ordinary object view (including REMADE_AWAY).
+fn standing_object_key(key: u64) -> bool {
+    let generation = (key >> 32) as u32;
+    generation != 0 && generation >> 30 == 0
+}
+
+fn standing_mode(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("audit" | "1" | "on"))
+}
+
+// Track exact keys from resource destruction, never the ownerless view
+// cache's capacity eviction. Bounded storage; forgetting an old key is a
+// conservative false negative, not permission to clear a different view.
+#[derive(Default)]
+struct StandingReleased {
+    keys: std::collections::HashSet<u64>,
+    order: std::collections::VecDeque<u64>,
+}
+impl StandingReleased {
+    fn insert(&mut self, key: u64, cap: usize) {
+        if self.keys.insert(key) { self.order.push_back(key); }
+        while self.order.len() > cap {
+            if let Some(old) = self.order.pop_front() { self.keys.remove(&old); }
+        }
+    }
+}
+static STANDING_RELEASED: std::sync::LazyLock<Mutex<StandingReleased>> =
+    std::sync::LazyLock::new(|| Mutex::new(StandingReleased::default()));
+
+fn standing_sweep_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_SWEEP_STALE_KEPT").ok();
+        let on = standing_mode(raw.as_deref());
+        if matches!(raw.as_deref().map(str::trim), Some("1" | "on")) {
+            tracing::warn!("standing descriptor reclaim disabled: legacy flag runs audit only");
+        }
+        if on { tracing::info!("standing descriptor audit enabled; no descriptor mutation"); }
+        on
+    })
+}
+pub(crate) fn standing_sweep_enabled() -> bool { standing_sweep_mode() }
+
+/// Global budget for the read-only audit: one heap per frame, round-robin,
+/// at most 4096 slots and a cooperative 250 us deadline. No waiting for
+/// a registry/slot/history lock and no descriptor or resource mutation.
+/// The history is read in small batches; counts are observations only.
+pub(crate) fn sweep_standing_idle() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::TryLockError;
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // scanned, candidate observations, busy, passes, cumulative us, max us
+    static TOTAL: Mutex<[u64; 6]> = Mutex::new([0; 6]);
+    if !standing_sweep_mode() { return; }
+    let frame = crate::frame::current();
+    if LAST.swap(frame, Relaxed) == frame { return; }
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_micros(250);
+    let heap = {
+        let heaps = match VIEW_HEAPS.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if heaps.is_empty() { return; }
+        let index = NEXT.fetch_add(1, Relaxed) % heaps.len() as u64;
+        heaps[index as usize].1.upgrade()
+    };
+    let Some(heap) = heap else { return };
+    let stats = heap.audit_standing(deadline);
+    let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let mut total = TOTAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (sum, count) in total[..3].iter_mut().zip(stats) { *sum = sum.saturating_add(count); }
+    total[3] = total[3].saturating_add(1);
+    total[4] = total[4].saturating_add(us);
+    total[5] = total[5].max(us);
+    if total[3] == 1 || total[3] % 300 == 0 {
+        tracing::info!(frame, passes = total[3], scanned = total[0], candidate_observations = total[1], busy = total[2], cleared_slots = 0, total_us = total[4], max_us = total[5], "standing descriptor audit (cumulative; candidates not proven safe)");
+    }
+}
+
+#[test]
+fn pr23_standing_sweep_policy() {
+    assert!(!standing_mode(None));
+    assert!(!standing_mode(Some("0")));
+    assert!(standing_mode(Some("audit")));
+    // Legacy reclaim switches can only request a read-only audit.
+    assert!(standing_mode(Some("1")));
+    assert!(standing_mode(Some("on")));
+    assert!(!standing_mode(Some("unknown")));
+    assert!(!standing_object_key(0));
+    assert!(!standing_object_key(u32::MAX as u64));
+    assert!(standing_object_key(1u64 << 32));
+    for kind in 1..=3u64 { assert!(!standing_object_key(kind << 62)); }
+    let mut released = StandingReleased::default();
+    released.insert(1 << 32, 2);
+    released.insert(2 << 32, 2);
+    released.insert(2 << 32, 2);
+    released.insert(3 << 32, 2);
+    assert!(!released.keys.contains(&(1 << 32)));
+    assert!(released.keys.contains(&(2 << 32)));
+    assert!(released.keys.contains(&(3 << 32)));
+}
+
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
 /// recording thread asks at every descriptor the title writes, and a lock's
 /// count, even one only read, is a line of memory they pass between them. A
@@ -1577,12 +1683,17 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     let mut staged = Vec::new();
+    let track_standing = standing_sweep_enabled();
+    let mut standing_keys = Vec::new();
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
+        }
+        if track_standing && matches!(view, View::Shader(..)) {
+            standing_keys.push(u64::from(generation) << 32 | u64::from(i));
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
@@ -1605,6 +1716,10 @@ pub(crate) fn forget(resource: usize) {
     // entry retirement must happen after dropping `VIEWS`.
     drop(ended);
     drop(views);
+    if !standing_keys.is_empty() {
+        let mut released = STANDING_RELEASED.lock().unwrap_or_else(|e| e.into_inner());
+        for key in standing_keys { released.insert(key, 65_536); }
+    }
     stage::retire_released(&staged);
 }
 

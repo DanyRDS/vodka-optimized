@@ -11532,6 +11532,11 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        // The experimental standing-slot scan piggybacks on existing idle
+        // submission boundaries. Never settle extra flights for this scan.
+        if crate::descriptor::standing_sweep_enabled() && !flying() {
+            crate::descriptor::sweep_standing_idle();
+        }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
