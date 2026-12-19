@@ -1,6 +1,6 @@
 # VODKA Optimized
 
-VODKA Optimized PR22 is a clean control build of VODKA 0.7.6 with Optimized launcher and packaging infrastructure. The renderer, HLE, shader translator and replacements match the upstream release exactly. Use CapFrameX for benchmarks; the Optimized in-game recorder and experimental optimizations are retained in PR21, not in this build. See [clean baseline and comparison plan](docs/clean-baseline-0.7.6.md).
+This branch combines [VODKA 0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7) with four upstream changes for city driving. It retains the Optimized launcher, private paths and portable packaging. See the [comparison guide](docs/city-0.7.7.md) for the control revision, switches and test route.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
