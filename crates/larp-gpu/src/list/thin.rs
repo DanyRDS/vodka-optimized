@@ -409,6 +409,7 @@ impl Front {
             } else {
                 ready.queue.push_back(recording.clone());
             }
+            READY_LEN.store(ready.queue.len(), Relaxed);
             ready.idle != 0
         };
         if wake {
@@ -563,6 +564,9 @@ impl ReadyQueue {
 
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
+/// Lock-free mirror of `READY.queue.len()` for chunk-boundary backlog checks
+/// (updated while holding `READY`, read relaxed to avoid mutex contention).
+static READY_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static WORK: Condvar = Condvar::new();
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
@@ -1421,6 +1425,7 @@ impl Recording {
         match ready.queue.iter().position(|r| Arc::ptr_eq(r, self)) {
             Some(i) => {
                 ready.queue.remove(i);
+                READY_LEN.store(ready.queue.len(), Relaxed);
                 true
             }
             None => false,
@@ -1569,6 +1574,7 @@ impl Recording {
                                 && active.yield_excess(limit)
                             {
                                 ready.queue.push_back(self.clone());
+                                READY_LEN.store(ready.queue.len(), Relaxed);
                                 return None;
                             }
                         }
@@ -1636,14 +1642,19 @@ impl Recording {
                 let slot = &WORKER_SLOTS[s];
                 let required = self.required.load(Acquire);
                 let waiting = self.waiters.load(Acquire) != 0;
+                let backlog = READY_LEN.load(Relaxed) >= 4;
                 if slot.is_boosted() {
-                    if demand_prio && should_demote(required, waiting) {
+                    if demand_prio && should_demote(required, waiting) && !backlog {
                         slot.ensure_normal();
                     } else {
                         let limit = boost_limit(stream_pressure(), waiting);
                         slot.demote_excess(&BOOSTED_WORKERS, limit, set_thread_priority_os);
                     }
-                } else if mode == PriorityMode::AboveNormal || waiting || required && SUBMITTING.load(Acquire) != 0 {
+                } else if mode == PriorityMode::AboveNormal
+                    || waiting
+                    || (required && SUBMITTING.load(Acquire) != 0)
+                    || backlog
+                {
                     slot.boost_if_epoch(ep, true, waiting);
                 }
             }
@@ -1786,6 +1797,7 @@ fn start() {
                         let capped = !ready.queue.is_empty() && !submitting
                             && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
+                            READY_LEN.store(ready.queue.len(), Relaxed);
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
                             break (r, ActiveWorker::admit(slot));
@@ -1960,6 +1972,9 @@ fn promote_pending(
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
+    if std::ptr::eq(queue, &READY) {
+        READY_LEN.store(ready.queue.len(), Relaxed);
+    }
     let wake = remaining.min(ready.idle);
     (first, wake)
 }
@@ -2062,6 +2077,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                     for rec in &pending {
                         if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
                             found = ready.queue.remove(pos);
+                            READY_LEN.store(ready.queue.len(), Relaxed);
                             break;
                         }
                     }

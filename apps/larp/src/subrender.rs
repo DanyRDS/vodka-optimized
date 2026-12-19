@@ -1856,12 +1856,22 @@ const EMA_WRITE_DONE: u64 = 1 << 16;
 fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
-        && *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_FAST_POP").as_deref() == Ok("1"))
+        && *ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false" | "OFF" | "FALSE")
+            )
+        })
 }
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SUBRENDER_A2_FIRST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.

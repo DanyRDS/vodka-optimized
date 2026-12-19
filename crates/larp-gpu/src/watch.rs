@@ -960,6 +960,7 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
 /// [`writes_into`] that also records per-2 MiB chunk marks into `marks`
 /// under the same journal shard lock (`LARP_COLD_SKIP`,
 /// `crate::shadow::cold_skip`).
+#[allow(dead_code)]
 pub(crate) fn writes_marked(
     start: usize,
     end: usize,
@@ -970,7 +971,7 @@ pub(crate) fn writes_marked(
     writes_marked_into(start, end, guarded, marks, &mut out).map(|now| (now, out))
 }
 
-fn writes_marked_into(
+pub(crate) fn writes_marked_into(
     start: usize,
     end: usize,
     guarded: bool,
@@ -1004,9 +1005,7 @@ fn writes_marked_into(
     // A known view: the kernel asking would fail.
     if guarded && known_view(first * PAGE) {
         crate::vmcalls::spared();
-        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
-        out.extend(fresh);
-        return Some(now);
+        return writes_guarded_marked_into(start, end, marks, out);
     }
     let ww = lock_write_watch(first * PAGE, last * PAGE);
     if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
@@ -1024,9 +1023,7 @@ fn writes_marked_into(
         if !guarded {
             return None;
         }
-        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
-        out.extend(fresh);
-        return Some(now);
+        return writes_guarded_marked_into(start, end, marks, out);
     };
     #[cfg(feature = "diagnostics")]
     calls::covered(first, last, start, end);
@@ -1105,19 +1102,34 @@ pub(crate) fn clean_guarded_or_journal(
 
 /// [`writes`] for memory already known to be guarded `MEM_MAPPED` view
 /// memory: skips the `GetWriteWatch` syscall (which always fails on views).
+#[allow(dead_code)]
 pub(crate) fn writes_guarded_marked(
     start: usize,
     end: usize,
     marks: Option<&mut Vec<(usize, u64)>>,
 ) -> Option<(u64, Vec<(usize, u64)>)> {
+    let mut out = Vec::new();
+    writes_guarded_marked_into(start, end, marks, &mut out).map(|now| (now, out))
+}
+
+/// [`writes_guarded_marked`] into the caller's `out` (cleared first) so
+/// hot-path refreshes reuse thread-local scratch instead of allocating.
+pub(crate) fn writes_guarded_marked_into(
+    start: usize,
+    end: usize,
+    marks: Option<&mut Vec<(usize, u64)>>,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
+    out.clear();
     if start >= end {
-        return Some((ASKED.load(Ordering::Acquire), Vec::new()));
+        return Some(ASKED.load(Ordering::Acquire));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
     if light_refresh() && PUBLISHED.all(bfirst, blast) {
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        return Some((now, journal_read_range_marked(first, last, marks)));
+        journal_read_range_into(first, last, marks, out);
+        return Some(now);
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1130,23 +1142,23 @@ pub(crate) fn writes_guarded_marked(
         add(C::Watches, 1);
         add(C::WatchUs, guard_us);
     }
-    let (now, out) = if guarded.is_empty() {
+    let now = if guarded.is_empty() {
         drop(pending_note);
         wait_pending_journal_notes(first, last);
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
-        let out = journal_read_range_marked(first, last, marks);
-        (now, out)
+        journal_read_range_into(first, last, marks, out);
+        now
     } else {
         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
         let whole: Vec<(usize, u16)> = guarded.into_iter().map(|p| (p, u16::MAX)).collect();
         let _ = journal_record_and_read_marked(&whole, now, 0, 0, false, None);
         drop(pending_note);
         wait_pending_journal_notes(first, last);
-        let out = journal_read_range_marked(first, last, marks);
-        (now, out)
+        journal_read_range_into(first, last, marks, out);
+        now
     };
     publish_clean(bfirst, blast);
-    Some((now, out))
+    Some(now)
 }
 
 /// Guarded blocks of view memory.

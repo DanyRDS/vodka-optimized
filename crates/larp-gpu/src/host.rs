@@ -11088,6 +11088,11 @@ impl Host {
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: smallvec::SmallVec<[Declared; 4]> =
             back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Fast path: nothing declared, no card copies, and no pending card dirty/sent sweep.
+        // Skips locking compute flights (`air` Vec + FastSet) and `QUEUE_ORDER`.
+        if declared.is_empty() && copies.is_empty() && !crate::shadow::card_sweep_pending() {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -16379,6 +16384,12 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
+            // LPT order: dispatch the largest dirty spans first so one big
+            // buffer never lands at the tail of the parallel batch.
+            self.refreshes.sort_unstable_by(|a, b| {
+                b.to.saturating_sub(b.from)
+                    .cmp(&a.to.saturating_sub(a.from))
+            });
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // Publish time and bytes together at the join. A present during
