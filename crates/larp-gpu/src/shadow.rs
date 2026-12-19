@@ -302,9 +302,39 @@ static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     /// Reusable scratch buffer for `crate::watch::writes_marked_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WATCH_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
     /// Reusable scratch buffer for `LARP_COLD_SKIP` per-2 MiB chunk marks.
-    static MARKS_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+// A nested refresh gets a fresh vector. Never hold a thread-local borrow across
+// the copy, which can itself enter the watch path.
+type WatchBuffer = Vec<(usize, u64)>;
+
+fn with_watch_buffer<T>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<WatchBuffer>>,
+    f: impl FnOnce(&mut WatchBuffer) -> T,
+) -> T {
+    key.with(|cell| {
+        let mut scratch = cell.take();
+        scratch.clear();
+        let result = f(&mut scratch);
+        cell.set(scratch);
+        result
+    })
+}
+
+#[test]
+fn nested_watch_buffers_preserve_outer_writes() {
+    with_watch_buffer(&WATCH_SCRATCH, |outer| {
+        outer.push((1, 2));
+        with_watch_buffer(&WATCH_SCRATCH, |inner| {
+            assert!(inner.is_empty());
+            inner.push((2, 3));
+        });
+        assert_eq!(outer.as_slice(), &[(1, 2)]);
+    });
+    with_watch_buffer(&WATCH_SCRATCH, |next| assert!(next.is_empty()));
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -3292,9 +3322,8 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
+            let Some((now, stale)) = with_watch_buffer(&WATCH_SCRATCH, |written| {
+                let now = crate::watch::writes_into(a, e, written)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let stale: Vec<usize> = written
                     .iter()
@@ -3512,9 +3541,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                let watched_copied = WATCH_SCRATCH.with(|cell| {
-                    let mut written = cell.borrow_mut();
-                    let now = crate::watch::writes_marked_into(first, last, true, None, &mut written)?;
+                let watched_copied = with_watch_buffer(&WATCH_SCRATCH, |written| {
+                    let now = crate::watch::writes_marked_into(first, last, true, None, written)?;
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3535,7 +3563,7 @@ impl Shadow {
                     } else {
                         crate::watch::subpages(first, last)
                     };
-                    let copied = self.copy_stale_pieces(&group, span, now, &written, &subs);
+                    let copied = self.copy_stale_pieces(&group, span, now, written, &subs);
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3636,11 +3664,8 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
-            let watched_copied = WATCH_SCRATCH.with(|wcell| {
-                MARKS_SCRATCH.with(|mcell| {
-                    let mut written = wcell.borrow_mut();
-                    let mut marks = mcell.borrow_mut();
-                    marks.clear();
+            let watched_copied = with_watch_buffer(&WATCH_SCRATCH, |written| {
+                with_watch_buffer(&MARKS_SCRATCH, |marks| {
 
                     // Known guarded view spans go straight to guards without touching GetWriteWatch.
                     if mode == WATCHED_GUARDED {
@@ -3648,7 +3673,7 @@ impl Shadow {
                             from,
                             to,
                             skip.then_some(&mut *marks),
-                            &mut written,
+                            written,
                         ) {
                             #[cfg(feature = "diagnostics")]
                             {
@@ -3660,7 +3685,7 @@ impl Shadow {
                                 from,
                                 to,
                                 now,
-                                &written,
+                                written,
                                 &[],
                                 skip.then_some(marks.as_slice()),
                             );
@@ -3690,7 +3715,7 @@ impl Shadow {
                         to,
                         false,
                         skip.then_some(&mut *marks),
-                        &mut written,
+                        written,
                     ) {
                         self.watched.store(1, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
@@ -3709,7 +3734,7 @@ impl Shadow {
                             from,
                             to,
                             now,
-                            &written,
+                            written,
                             &subs,
                             skip.then_some(marks.as_slice()),
                         );
@@ -3737,7 +3762,7 @@ impl Shadow {
                         from,
                         to,
                         skip.then_some(&mut *marks),
-                        &mut written,
+                        written,
                     ) {
                         self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
@@ -3750,7 +3775,7 @@ impl Shadow {
                             from,
                             to,
                             now,
-                            &written,
+                            written,
                             &[],
                             skip.then_some(marks.as_slice()),
                         );

@@ -564,9 +564,9 @@ impl ReadyQueue {
 
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
-/// Lock-free mirror of `READY.queue.len()` for chunk-boundary backlog checks
+/// Lock-free hint for worker priority only. Queue ownership and wakes still use READY.
 /// (updated while holding `READY`, read relaxed to avoid mutex contention).
-static READY_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static READY_LEN: AtomicUsize = AtomicUsize::new(0);
 static WORK: Condvar = Condvar::new();
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
@@ -1922,6 +1922,18 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize) {
+    // Unit tests also use private queues. Never publish their counts to workers.
+    let local = AtomicUsize::new(0);
+    let len = if std::ptr::eq(queue, &READY) { &READY_LEN } else { &local };
+    promote_counted(pending, queue, by_size, len)
+}
+
+fn promote_counted(
+    pending: &mut [Arc<Recording>],
+    queue: &Mutex<ReadyQueue>,
+    by_size: bool,
+    len: &AtomicUsize,
+) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
@@ -1951,6 +1963,7 @@ fn promote_pending(
             ready.queue.push_front(rec);
             remaining += 1;
         }
+        len.store(ready.queue.len(), Relaxed);
         return (first, remaining.min(ready.idle));
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
@@ -1972,9 +1985,7 @@ fn promote_pending(
     for r in ordered.rev() {
         ready.queue.push_front(r);
     }
-    if std::ptr::eq(queue, &READY) {
-        READY_LEN.store(ready.queue.len(), Relaxed);
-    }
+    len.store(ready.queue.len(), Relaxed);
     let wake = remaining.min(ready.idle);
     (first, wake)
 }
@@ -3593,10 +3604,12 @@ mod scheduler_tests {
                             hits.push_back(expected.remove(i).unwrap());
                         }
                     }
-                    let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+                    let len = AtomicUsize::new(expected.len() + hits.len());
+                    let (first, wake) = promote_counted(&mut pending, &queue, by_size, &len);
                     assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
                     assert_eq!(wake, idle.min(hits.len()));
                     hits.append(&mut expected);
+                    assert_eq!(len.load(Relaxed), hits.len(), "pending={n}");
                     assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(hits.iter().map(Arc::as_ptr)));
                 }
             }

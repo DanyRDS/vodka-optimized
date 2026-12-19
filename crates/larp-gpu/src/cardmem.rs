@@ -664,10 +664,14 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 fn price_copy_slabs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_PRICE").is_ok_and(|v| v.trim() == "1");
+        let on = slab_price_enabled(std::env::var("LARP_COPY_SLAB_PRICE").ok().as_deref());
         tracing::info!(on, "perf: price copy-slab growth into card growth (LARP_COPY_SLAB_PRICE)");
         on
     })
+}
+
+fn slab_price_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
@@ -930,10 +934,11 @@ mod tests {
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
 
-
     #[test]
     fn copy_slab_pricing_is_off_by_default() {
-        assert!(!super::price_copy_slabs());
+        assert!(!super::slab_price_enabled(None));
+        assert!(!super::slab_price_enabled(Some("0")));
+        assert!(super::slab_price_enabled(Some(" 1 ")));
     }
 
     #[test]
