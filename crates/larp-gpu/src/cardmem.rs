@@ -647,8 +647,27 @@ pub fn texture_drop_status() -> String {
 
 /// Price both texture and DEFAULT copy heap growth since the DXGI sample.
 /// Published and in-flight slab capacity are counted once in reserved().
+///
+/// Copy-slab growth is priced only with `LARP_COPY_SLAB_PRICE=1` (the
+/// v0.7.7 rule). Unset or `0` restores the v0.7.6 rule: texture growth is
+/// never refused because copy slabs grew in the same look window. Refused
+/// growth falls back to slower paths and shows as late or missing textures
+/// while the card still has room; refusing can cost more than it saves,
+/// the same lesson as the removed slab auto-gate.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
+    let slabs = if price_copy_slabs() { crate::ownedslab::reserved() } else { 0 };
+    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), slabs, bytes)
+}
+
+/// `LARP_COPY_SLAB_PRICE=1` only: price copy-slab growth into the card
+/// growth checks ([`may_grow`]). Default off.
+fn price_copy_slabs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_SLAB_PRICE").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: price copy-slab growth into card growth (LARP_COPY_SLAB_PRICE)");
+        on
+    })
 }
 
 fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
@@ -910,6 +929,12 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+
+    #[test]
+    fn copy_slab_pricing_is_off_by_default() {
+        assert!(!super::price_copy_slabs());
+    }
 
     #[test]
     fn zero_budget_skips_pressure_sampling_but_keeps_refusals() {
