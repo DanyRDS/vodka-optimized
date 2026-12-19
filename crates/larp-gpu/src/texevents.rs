@@ -1007,6 +1007,48 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// True only for the process-wide `REGISTRY` singleton so local test
+    /// registries do not perturb `SHOWN_COUNTS`.
+    tracked: bool,
+}
+
+/// Lock-free counting filter over live slot handles in `Registry::by_handle`
+/// and `Registry::lingering` for the singleton `REGISTRY`. Every insert or
+/// remove updates its bucket under the `REGISTRY` mutex so a zero bucket
+/// guarantees the handle is absent from both maps without taking `REGISTRY`.
+const SHOWN_BUCKETS: usize = 2048;
+static SHOWN_COUNTS: [std::sync::atomic::AtomicU32; SHOWN_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SHOWN_BUCKETS];
+
+#[inline]
+fn shown_bucket(handle: u64) -> usize {
+    (handle.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 53) as usize
+}
+
+/// Called only while holding the `REGISTRY` mutex. Uses saturating arithmetic
+/// with a plain `Release` store (no concurrent writers) so buckets can never
+/// wrap in release builds.
+#[inline]
+fn shown_inc(tracked: bool, handle: u64) {
+    if tracked {
+        let slot = &SHOWN_COUNTS[shown_bucket(handle)];
+        let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+        slot.store(cur.saturating_add(1), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Called only while holding the `REGISTRY` mutex. Guards against release-mode
+/// underflow wrap while preserving the `debug_assert!` invariant check.
+#[inline]
+fn shown_dec(tracked: bool, handle: u64) {
+    if tracked {
+        let slot = &SHOWN_COUNTS[shown_bucket(handle)];
+        let cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+        debug_assert!(cur > 0, "texevents: SHOWN_COUNTS underflow for handle {handle:#x}");
+        if cur > 0 {
+            slot.store(cur - 1, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl Registry {
@@ -1043,13 +1085,18 @@ impl Registry {
             return;
         }
         self.forget_slot(handle);
-        self.by_handle.insert(handle, shown);
+        if self.by_handle.insert(handle, shown).is_none() {
+            shown_inc(self.tracked, handle);
+        }
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        if self.lingering.remove(&handle).is_some() {
+            shown_dec(self.tracked, handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        shown_dec(self.tracked, handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1092,7 +1139,7 @@ static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Registry::default))
+    f(g.get_or_insert_with(|| Registry { tracked: true, ..Registry::default() }))
 }
 
 /// An upload waiting for a drain.
@@ -2455,12 +2502,16 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if SHOWN_COUNTS[shown_bucket(handle)].load(std::sync::atomic::Ordering::Acquire) != 0 {
+        with_registry(|r| r.forget_slot(handle));
+    }
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if SHOWN_COUNTS[shown_bucket(handle)].load(std::sync::atomic::Ordering::Acquire) != 0 {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
 }
 
@@ -3085,18 +3136,22 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return over;
     }
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
-    with_registry(|r| {
-        over.retain(|(handle, hosted)| {
-            if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
-                r.lingering.remove(handle);
-            }
-            // One made again since shows what the registry records for it:
-            // another texture, or this one again (a slot freed and given to
-            // another view of a texture still loaded, [`slot_freed`]).
-            !r.by_handle.contains_key(handle)
-        });
-    });
+    with_registry(|r| finish_lingered(r, &mut over));
     over
+}
+
+fn finish_lingered(r: &mut Registry, over: &mut Vec<(u64, Arc<Hosted>)>) {
+    over.retain(|(handle, hosted)| {
+        if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted))
+            && r.lingering.remove(handle).is_some()
+        {
+            shown_dec(r.tracked, *handle);
+        }
+        // One made again since shows what the registry records for it:
+        // another texture, or this one again (a slot freed and given to
+        // another view of a texture still loaded, [`slot_freed`]).
+        !r.by_handle.contains_key(handle)
+    });
 }
 
 /// Whether the linger of the slot at `handle`, over by [`lingered`], is
@@ -3513,7 +3568,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
                 if let Some(shown) = r.by_handle.remove(&handle) {
-                    r.lingering.insert(handle, (shown, hosted.clone()));
+                    if r.lingering.insert(handle, (shown, hosted.clone())).is_some() {
+                        shown_dec(r.tracked, handle);
+                    }
                 }
                 unbind.push((handle, hosted));
             }
@@ -6693,6 +6750,74 @@ mod registry_tests {
         registry.forget_slot(1);
         assert!(!registry.by_address.contains_key(&8192));
         assert_eq!(registry.by_handle.len(), 1);
+    }
+
+    #[test]
+    fn shown_filter_tracks_show_release_lingered_and_unshown() {
+        use std::sync::atomic::Ordering;
+
+        let make_hosted = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
+        let show_on = |r: &mut Registry, slot: u64, address: u32, hosted: &Arc<Hosted>| {
+            let mut desc = [0; 16];
+            desc[10] = address;
+            let view = View::Placed(false, [0; 14], desc);
+            let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
+            let position = r.by_address.get(&u64::from(address)).and_then(|v| v.iter().position(|(h, _)| *h == slot));
+            r.show(slot, &view, &found, position);
+        };
+
+        let handle = 0xD00D_F00D_CAFE_1234u64;
+        let addr1 = 0x7FFF_1000u32;
+        let addr2 = 0x7FFF_2000u32;
+        let bucket = super::shown_bucket(handle);
+        let before = super::SHOWN_COUNTS[bucket].load(Ordering::Acquire);
+        let (h1, h2) = (make_hosted(), make_hosted());
+
+        // Untracked local registry operations must not perturb global SHOWN_COUNTS.
+        let mut local = Registry::default();
+        show_on(&mut local, handle, addr1, &h1);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before);
+        local.forget_slot(handle);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before);
+
+        // 1. Singleton show -> increment; unshown -> decrement back to baseline.
+        super::with_registry(|r| show_on(r, handle, addr1, &h1));
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before + 1);
+        super::unshown(handle);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before);
+        // Absent handle fast-skips cleanly without underflow.
+        super::not_shown(handle);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before);
+
+        // 2. release() moves by_handle -> lingering (net zero), and replacing an
+        //    existing lingering entry for the same handle decrements the filter by 1.
+        super::with_registry(|r| show_on(r, handle, addr1, &h1));
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before + 1);
+        super::release(u64::from(addr1), 4096, 0);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before + 1);
+
+        // Simulate a second live binding while the previous lingering entry is still present
+        // so release() takes the `r.lingering.insert(...).is_some()` replacement branch.
+        super::with_registry(|r| {
+            r.by_handle.insert(
+                handle,
+                Shown { address: u64::from(addr2), key: [0; 14], view: [0; 10], resolved: [0; 10] },
+            );
+            super::shown_inc(r.tracked, handle);
+            r.by_address.entry(u64::from(addr2)).or_default().push((handle, h2.clone()));
+        });
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before + 2);
+        super::release(u64::from(addr2), 4096, 0);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before + 1);
+
+        // 3. finish_lingered() removes the lingering entry and decrements back to baseline.
+        let mut over = vec![(handle, h2.clone())];
+        super::with_registry(|r| super::finish_lingered(r, &mut over));
+        assert_eq!(over.len(), 1);
+        assert_eq!(super::SHOWN_COUNTS[bucket].load(Ordering::Acquire), before);
+
+        // Clean up any queued unbind notifications from release().
+        super::with_queue(|q| q.unbind.retain(|(h, _)| *h != handle));
     }
 }
 
