@@ -89,21 +89,25 @@ jobs:
           key: ${{ steps.tools.outputs.cache }}-${{ github.sha }}
           restore-keys: |
             ${{ steps.tools.outputs.cache }}-
-      - name: Verify clean upstream renderer and HLE source trees
+      - name: Verify VODKA 0.7.7 and reviewed city patch sources
         run: |
           $expected = @{
-            'crates/larp-gpu' = '31925792f39c1aeaa58860f0cb09abb7faabc150'
-            'crates/larp-hle' = 'caaa672bc925e5a23d1a6b63862f64cac4cde432'
-            'crates/larp-shader' = 'e4aeb1e3576ecd2cdeb1f1b9f65a78994be1b490'
-            'shaders' = '1f490dd148d450e44c67afd7406a0cc57228558f'
-            'apps/larp/src/run.rs' = 'dfafdd863e8adadd606f75467a21a61f8e187657'
+            'crates/larp-gpu' = '6d0807e1b0f3a2deb19188714db7a75f05dbbbfd'
+            'crates/larp-hle' = 'feae507c8072072c2134ed661a6ee396bdc433de'
+            'crates/larp-shader' = '31fac141a0f12fc42ba52f273540a5b8ae35c0f7'
+            'shaders' = 'e85d40b12a6a5ddc6c7d0b16091ff82f4e9d82eb'
+            'apps/larp/src/run.rs' = '07b786fb4c99577bfb67fb7ec645a0eb1003f897'
           }
           foreach ($path in $expected.Keys) {
             $actual = (git rev-parse "HEAD:$path").Trim()
             if ($LASTEXITCODE -ne 0 -or $actual -cne $expected[$path]) {
-              throw "Clean baseline mismatch: $path ($actual)"
+              throw "City build source mismatch: $path ($actual)"
             }
           }
+      - name: Check scheduling, copy budgets, SRV reuse and texture lifetimes
+        run: |
+          cargo test --locked -p larp-gpu --lib -- burst_promotion_matches_scalar nested_watch_buffers copy_slab_pricing nonrt_vram_switches fed_table_srv_cache shown_filter_tracks
+          if ($LASTEXITCODE -ne 0) { throw 'City regression tests failed.' }
       - name: Build and verify the portable package
         id: package
         env:
