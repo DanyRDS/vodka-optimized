@@ -1,6 +1,6 @@
 # VODKA Optimized
 
-VODKA Optimized is a performance-focused fork of VODKA 0.7.5. See [upgrading to 0.7.5](docs/updating-to-0.7.5.md).
+This branch combines [VODKA 0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7) with four upstream changes for city driving. It retains the Optimized launcher, private paths and portable packaging. See the [comparison guide](docs/city-0.7.7.md) for the control revision, switches and test route.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 

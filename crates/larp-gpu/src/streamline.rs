@@ -418,17 +418,25 @@ pub(crate) fn load_mfg_unlocker() {
 /// The MFG Unlocker's DLL is loaded ([`load_mfg_unlocker`]).
 static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Raw residency, independent of the generated-frame multiplier policy.
+pub(crate) fn mfg_unlocker_resident() -> bool {
+    MFG_UNLOCKER_LOADED.load(Relaxed)
+}
+
+fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
+    resident && most.map(str::trim) != Some("1")
+}
+
 /// Whether the MFG Unlocker is loaded: it changes the generated-frame count
 /// inside DLSS-G, while Streamline still reports the card's own most (one on
 /// RTX 20/30/40), so [`crate::dlssfg`] does not hold to that most. A count
 /// Streamline refuses is still stepped down ([`stepped_down_max`]).
 /// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
 pub(crate) fn mfg_unlocker_loaded() -> bool {
-    MFG_UNLOCKER_LOADED.load(Relaxed)
-        && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
+    unlocker_multiplier(mfg_unlocker_resident(), std::env::var("LARP_MFG_STREAMLINE_MOST").ok().as_deref())
 }
 
-pub(crate) fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
+fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
     let modes = match value.trim().to_ascii_lowercase().as_str() {
         "off" => return Ok(None),
         "auto-precision" | "auto-int8" => ("Auto-INT8", "Mixed"),
@@ -473,12 +481,6 @@ fn dlss_int8_ini(sr_mode: &str, rr_mode: &str, fg: bool) -> String {
     )
 }
 
-static LOADED_INT8: std::sync::OnceLock<(&'static str, &'static str, bool)> = std::sync::OnceLock::new();
-
-pub(crate) fn profile_int8() -> Option<(&'static str, &'static str, bool)> {
-    LOADED_INT8.get().copied()
-}
-
 /// The INT8 interposer must be loaded before Streamline or NGX initializes.
 pub(crate) fn load_dlss_int8() {
     static LOAD: std::sync::Once = std::sync::Once::new();
@@ -513,8 +515,7 @@ pub(crate) fn load_dlss_int8() {
             return;
         }
         let ini = dir.join("dlssg_sm86.ini");
-        let frame_generation = dlss_int8_fg();
-        if let Err(error) = std::fs::write(&ini, dlss_int8_ini(sr_mode, rr_mode, frame_generation)) {
+        if let Err(error) = std::fs::write(&ini, dlss_int8_ini(sr_mode, rr_mode, dlss_int8_fg())) {
             tracing::warn!(path = %ini.display(), %error, "DLSS INT8: could not write the runtime configuration");
             return;
         }
@@ -525,10 +526,7 @@ pub(crate) fn load_dlss_int8() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %dll.display(), %error, "DLSS INT8: could not load the DLL");
         } else {
-            if crate::profile::status().is_some() {
-                let _ = LOADED_INT8.set((sr_mode, rr_mode, frame_generation));
-            }
-            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation, "DLSS INT8: DLL loaded");
+            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = dlss_int8_fg(), "DLSS INT8: DLL loaded");
         }
     });
 }
@@ -1251,6 +1249,14 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{dlss_int8_ini, dlss_int8_modes};
+
+    #[test]
+    fn multiplier_mask_does_not_define_residency() {
+        assert!(!super::unlocker_multiplier(false, None));
+        assert!(super::unlocker_multiplier(true, None));
+        assert!(super::unlocker_multiplier(true, Some("0")));
+        assert!(!super::unlocker_multiplier(true, Some(" 1 ")));
+    }
 
     #[test]
     fn support_error_keeps_the_probe_result_and_only_its_remedy() {

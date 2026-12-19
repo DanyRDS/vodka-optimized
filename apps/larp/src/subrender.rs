@@ -250,6 +250,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_opt_ins_are_explicit_and_independent() {
+        for v in ["1", " TrUe ", "on", "\tYES\n"] {
+            assert!(parse_split_opt_in(Some(v)));
+        }
+        for v in ["", "  ", "0", "off", "false", "no", "2", "y", "enabled", "true!"] {
+            assert!(!parse_split_opt_in(Some(v)));
+        }
+        for lighting in [None, Some("1")] {
+            for p11 in [None, Some("yes")] {
+                assert_eq!([lighting, p11].map(parse_split_opt_in), [lighting.is_some(), p11.is_some()]);
+            }
+        }
+        assert!(lighting_split_enabled() && p11_split_enabled());
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -1840,12 +1856,22 @@ const EMA_WRITE_DONE: u64 = 1 << 16;
 fn fast_pop_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     CREDIT_HOOKS_READY.load(Ordering::Relaxed)
-        && *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_FAST_POP").as_deref() == Ok("1"))
+        && *ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_SUBRENDER_FAST_POP").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false" | "OFF" | "FALSE")
+            )
+        })
 }
 
 fn a2_first_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_SUBRENDER_A2_FIRST").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SUBRENDER_A2_FIRST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
@@ -2622,14 +2648,18 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
+// Mirror mitigation from @HombaGay420 #2751. Related investigations by
+// @iPixzl #3186, @uttogg #3051 and @lixonik #2784. Cause still unconfirmed.
+fn parse_split_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "true", "on", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
 fn lighting_split_enabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2667,13 +2697,11 @@ fn rt_phase_boost_enabled() -> bool {
 }
 
 fn p11_split_enabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

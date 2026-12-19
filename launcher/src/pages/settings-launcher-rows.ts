@@ -14,7 +14,7 @@ let shortcutError: typeof state.notice
 export function renderLauncherRows(): string {
   const checked = savingWindowState ?? state.config.rememberWindowState ?? true
   const disabled = editingShortcut ? ' disabled' : ''
-  const { boot, config } = state
+  const { boot } = state
   return `
     <div class="setting-row">
       <div class="setting-info">
@@ -25,16 +25,10 @@ export function renderLauncherRows(): string {
     </div>
     <div class="setting-row">
       <div class="setting-info">
-        <label class="setting-label" for="profiler-mode">${tx('Performance profiler')}</label>
-        <p class="setting-desc">${tx('Press Ctrl+Shift+F11 in the game to start or stop recording. F9 shows its status.')}</p>
+        <span class="setting-label">${tx('Performance profiler')}</span>
+        <p class="setting-desc">PR22 clean baseline: built-in recorder unavailable. Use CapFrameX for new captures.</p>
       </div>
       <div class="setting-control-cell">
-        <select id="profiler-mode" class="select-native" data-profile-mode="1">
-          ${(['off', 'standard', 'advanced'] as const).map(mode => `<option value="${mode}"${(config.launch?.profileMode ?? 'off') === mode ? ' selected' : ''}>${mode.toUpperCase()}</option>`).join('')}
-        </select>
-        <select class="select-native" data-profile-seconds="1" aria-label="${tx('Benchmark duration')}">
-          ${[30, 60, 120, 300].map(seconds => `<option value="${seconds}"${(config.launch?.profileSeconds ?? 60) === seconds ? ' selected' : ''}>${seconds} s</option>`).join('')}
-        </select>
         <button type="button" class="btn sm" data-action="open-benchmarks">${tx('Open benchmark reports')}</button>
       </div>
     </div>

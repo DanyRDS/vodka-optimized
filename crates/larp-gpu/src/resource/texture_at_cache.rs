@@ -1,6 +1,6 @@
 //! Bounded per-thread lookup adapted from Bud-Open (LarpCity #1279,
-//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Optimized enables
-//! this by default; set `LARP_TEXTURE_AT_CACHE=0` to restore the shared lookup.
+//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Opt in with
+//! `LARP_TEXTURE_AT_CACHE=1`.
 //!
 //! Only [`super::PLACED_TEXTURES`] qualifies. Its first reference stays in
 //! the append-only table for the run. We borrow that same identity, without
@@ -13,15 +13,15 @@ use std::sync::OnceLock;
 use super::This;
 use crate::host::FastMap;
 
-use crate::urban_policy::texture_cache_requested as requested;
-
-static ON: OnceLock<bool> = OnceLock::new();
-
-pub(crate) fn observed() -> Option<bool> {
-    ON.get().copied()
+fn requested(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
+        let s = raw.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    })
 }
 
 pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref()))
 }
 
@@ -62,9 +62,9 @@ mod tests {
     use crate::resource::placed_desc_key;
 
     #[test]
-    fn default_on_with_explicit_opt_out() {
-        assert!(requested(None));
+    fn explicit_opt_in_only() {
         for off in [
+            None,
             Some(""),
             Some("off"),
             Some("0"),

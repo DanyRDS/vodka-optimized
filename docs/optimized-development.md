@@ -2,7 +2,7 @@
 
 ## Build and test
 
-The current upstream baseline is VODKA 0.7.3. See [upgrading from 0.7.1](updating-to-0.7.3.md). On Windows, use rustup with the checkout's toolchain, Visual Studio Build Tools (C++ x64 and Windows SDK), x64 DXC, Node.js 24 and pnpm 11.21.0. Set `DXC` to the x64 compiler if SDK discovery needs an override. The launcher uses the Microsoft Edge WebView2 Runtime.
+PR22 uses the exact VODKA 0.7.6 renderer and HLE source trees. See [clean baseline](clean-baseline-0.7.6.md). The older profiling and optimization guides describe historical builds, not features of PR22. On Windows, use rustup with the checkout's toolchain, Visual Studio Build Tools (C++ x64 and Windows SDK), x64 DXC, Node.js 24 and pnpm 11.21.0. Set `DXC` to the x64 compiler if SDK discovery needs an override. The launcher uses the Microsoft Edge WebView2 Runtime.
 
 ```powershell
 .\scripts\tests\build-release.ps1

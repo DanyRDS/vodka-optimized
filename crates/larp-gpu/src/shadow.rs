@@ -70,6 +70,18 @@ pub(crate) mod cold_skip;
 
 use crate::watch::PAGE;
 
+// Publish before handing the first fed alias to any command-list recorder.
+// A loose window's element grid does not alias the fed heap.
+static FED_ELEMENT_ALIASES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_fed_element_alias() {
+    FED_ELEMENT_ALIASES.store(true, Ordering::Release);
+}
+
+pub(crate) fn fed_heap_has_element_aliases() -> bool {
+    FED_ELEMENT_ALIASES.load(Ordering::Acquire)
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -288,9 +300,41 @@ static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
+    /// Reusable scratch buffer for `crate::watch::writes_marked_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WATCH_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    /// Reusable scratch buffer for `LARP_COLD_SKIP` per-2 MiB chunk marks.
+    static MARKS_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+// A nested refresh gets a fresh vector. Never hold a thread-local borrow across
+// the copy, which can itself enter the watch path.
+type WatchBuffer = Vec<(usize, u64)>;
+
+fn with_watch_buffer<T>(
+    key: &'static std::thread::LocalKey<std::cell::Cell<WatchBuffer>>,
+    f: impl FnOnce(&mut WatchBuffer) -> T,
+) -> T {
+    key.with(|cell| {
+        let mut scratch = cell.take();
+        scratch.clear();
+        let result = f(&mut scratch);
+        cell.set(scratch);
+        result
+    })
+}
+
+#[test]
+fn nested_watch_buffers_preserve_outer_writes() {
+    with_watch_buffer(&WATCH_SCRATCH, |outer| {
+        outer.push((1, 2));
+        with_watch_buffer(&WATCH_SCRATCH, |inner| {
+            assert!(inner.is_empty());
+            inner.push((2, 3));
+        });
+        assert_eq!(outer.as_slice(), &[(1, 2)]);
+    });
+    with_watch_buffer(&WATCH_SCRATCH, |next| assert!(next.is_empty()));
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -532,6 +576,12 @@ fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
     true
 }
 
+/// Lock-free hint: whether [`card_dirty`] has any pending dirty ranges or
+/// unmerged sent ranges to sweep.
+pub(crate) fn card_sweep_pending() -> bool {
+    CARD_ANY_DIRTY.load(Ordering::Acquire) || CARD_ACTIVE_SENT.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
@@ -656,8 +706,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -697,7 +747,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -1358,7 +1408,7 @@ impl<T: Send, F: Fn(T) + Sync> WideBatch<T, F> {
 impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch<T, F> {
     fn run(&self, stop_when: Option<&AtomicUsize>) -> usize {
         let total = self.items.len();
-        let chunk = (total / 16).clamp(1, 4);
+        let chunk = if total <= 32 { 1 } else { (total / 16).clamp(1, 4) };
         let mut ran = 0;
         while !stop_when.is_some_and(|left| left.load(Ordering::Acquire) == 0) {
             let start = self.next.fetch_add(chunk, Ordering::Relaxed);
@@ -1386,16 +1436,14 @@ impl<T: Send + 'static, F: Fn(T) + Send + Sync + 'static> WideTask for WideBatch
     }
 }
 
-#[cfg(feature = "diagnostics")]
 thread_local! {
-    /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
+    /// This thread's calls of [`wide`] are background relay/copy-back work ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The calling thread's calls of [`wide`] are counted apart from the
-/// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
+/// The calling thread's calls of [`wide`] are background relay/copy-back work,
+/// queued behind submitting-thread batches so `prep_ms` never blocks on relay merges.
 pub(crate) fn wide_behind() {
-    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
@@ -1436,6 +1484,7 @@ fn workers() -> &'static Workers {
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
+                crate::host::disable_thread_power_throttling();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let batch = {
@@ -1470,7 +1519,6 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
         }
         return;
     }
-    #[cfg(feature = "diagnostics")]
     let behind = WIDE_BEHIND.with(|b| b.get());
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1478,7 +1526,14 @@ pub(crate) fn wide_for_each<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>
     let workers = workers();
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
-    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
+    {
+        let mut q = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
+        if behind {
+            q.push_back(task.clone());
+        } else {
+            q.push_front(task.clone());
+        }
+    }
     workers.more.notify_all();
 
     while batch.remaining.load(Ordering::Acquire) > 0 {
@@ -2049,30 +2104,17 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    // The ordinary once-per-second sweep already owns the submission lock.
-    // Sample before taking any window locks, and keep the RAM-dependent
-    // policy unchanged if the budget is unknown or pressure is small.
-    let pressure = crate::perf_flags::shadow_pressure_trim()
-        && crate::urban_policy::severe_shadow_pressure(crate::cardmem::figures().map(|f| (f.budget, f.used)));
-    let timeout = |s: &Shadow, normal_ms| {
-        crate::urban_policy::pressure_shadow_idle_ms(
-            normal_ms,
-            pressure,
-            s.carded() || s.mapped,
-            s.has_pending.load(Ordering::Acquire),
-        )
-    };
     let_go_idle_with(
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
         |s, idle_ms| {
             // A window of memory the GPU owns holds its bytes alone: kept.
-            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), timeout(s, idle_ms), IDLE_FRAMES)
+            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
         },
         |s, idle_ms| {
             !s.owned
-                && crate::host::long_ago(s.used.load(Ordering::Relaxed), timeout(s, idle_ms), IDLE_FRAMES)
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
@@ -2196,6 +2238,47 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 host lists and buffers"]
+fn hold_plain_then_note_equals_owned_use() {
+    use crate::askwhy::{Ask, Who};
+    let object = crate::bufobj::Object::new(0x10000, 65536, 0, 0, crate::bufobj::Heap::Coherent, false, false);
+    crate::bufobj::lock_opened(&object);
+    let copies = [
+        Shadow::uploaded_copy(object.clone()).unwrap(),
+        Shadow::fed_copy(0x20000, 65536).unwrap(),
+        Shadow::owned_copy(0x30000, 65536, false).unwrap(),
+    ];
+    for shadow in copies.map(Arc::new) {
+        let old = host().unwrap().new_list().unwrap();
+        let batch = host().unwrap().new_list().unwrap();
+        let address = shadow.start + 16;
+        for first in [true, false] {
+            let ask = Ask::sized(Who::HeapViews, 64);
+            assert_eq!(shadow.owned_use(&old, address, 64, ask), first);
+            let before = Arc::strong_count(&shadow);
+            batch.defer_refresh_batch(|holds| holds.hold_plain(&shadow));
+            shadow.note_owned_use(&batch, address, 64, ask);
+            assert_eq!(Arc::strong_count(&shadow), before + usize::from(first));
+            assert!(!batch.hold_copy(&shadow));
+            assert!(!old.hold_copy(&shadow));
+            #[cfg(feature = "diagnostics")]
+            {
+                assert!(old.holds_copy(&shadow) && batch.holds_copy(&shadow));
+                assert_eq!(old.noted_open_use(&object), batch.noted_open_use(&object));
+            }
+        }
+        assert_eq!(old.note_open_use(&object), !shadow.has_uploaded());
+        assert_eq!(batch.note_open_use(&object), !shadow.has_uploaded());
+        for list in [&old, &batch] {
+            list.close();
+            list.release();
+        }
+    }
+    crate::bufobj::lock_closing(&object);
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -2294,21 +2377,6 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
-    /// Same root refresh semantics, with an optional positive-witness cache for
-    /// non-owned deferred requests. Owned buffers must still note open writes.
-    pub(crate) fn refresh_root(self: &Arc<Self>, list: &HostList, address: u64, len: u64,
-        ask: crate::askwhy::Ask, exact: bool) {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var("LARP_ROOT_REFRESH_CACHE").as_deref() == Ok("1")) || self.owned {
-            if exact { self.refresh_exact(list, address, len, ask); }
-            else { self.refresh(list, address, len, ask); }
-            return;
-        }
-        self.place.asked(ask.who());
-        let len = len.min(self.start + self.len - address);
-        list.defer_root_refresh(self, address as usize, len as usize, ask, exact);
-    }
-
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,
@@ -2344,8 +2412,14 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        self.note_owned_use(list, address, asked, ask);
+        first
+    }
+
+    /// The list already holds this copy. Record reads outside its deferred lock.
+    pub(crate) fn note_owned_use(&self, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) {
+        let len = asked.min(self.start + self.len - address);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2357,7 +2431,7 @@ impl Shadow {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = (address, len, asked, ask);
-            return first;
+            return;
         }
         // The fed heap: its truth is title memory, not the GPU's. With the
         // feed's check the list notes the read, for its submission.
@@ -2366,13 +2440,12 @@ impl Shadow {
             if crate::heapfeed::check_on() {
                 list.fed_read(address, len, ask);
             }
-            return first;
+            return;
         }
         #[cfg(feature = "diagnostics")]
         crate::regions::kept(address as usize, len as usize);
         #[cfg(not(feature = "diagnostics"))]
         let _ = (address, len);
-        first
     }
 
     /// Brings exactly `len` bytes at `address` up to date when `list` is
@@ -2496,8 +2569,8 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed in a heap shared with other such copies. Reused ranges are
+    /// cleared before the first upload or shader access (`crate::ownedslab`).
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
@@ -2518,10 +2591,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
             slab = Some(placed);
             Some(buffer)
         });
@@ -2677,6 +2747,9 @@ impl Shadow {
             bytes >> 20,
             lines.bytes >> 20
         );
+        if self.fed {
+            note_fed_element_alias();
+        }
         made.push((k, buffer.clone()));
         Some((buffer, offset - from, bytes))
     }
@@ -3249,9 +3322,8 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
+            let Some((now, stale)) = with_watch_buffer(&WATCH_SCRATCH, |written| {
+                let now = crate::watch::writes_into(a, e, written)?;
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let stale: Vec<usize> = written
                     .iter()
@@ -3469,7 +3541,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let watched_copied = with_watch_buffer(&WATCH_SCRATCH, |written| {
+                    let now = crate::watch::writes_marked_into(first, last, true, None, written)?;
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3490,7 +3563,7 @@ impl Shadow {
                     } else {
                         crate::watch::subpages(first, last)
                     };
-                    let copied = self.copy_stale_pieces(&group, span, now, &written, &subs);
+                    let copied = self.copy_stale_pieces(&group, span, now, written, &subs);
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};
@@ -3498,6 +3571,9 @@ impl Shadow {
                         add(C::Checked, asked as u64);
                         add(C::Unchanged, asked.saturating_sub(copied) as u64);
                     }
+                    Some(copied)
+                });
+                if let Some(copied) = watched_copied {
                     bytes += copied;
                     continue;
                 }
@@ -3585,107 +3661,146 @@ impl Shadow {
 
             drop(spans);
             let skip = cold_skip();
-            let mut marks = Vec::new();
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
-            // Known guarded view spans go straight to guards without touching GetWriteWatch.
-            if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-                {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        let us = asking.elapsed().as_micros() as u64;
-                        crate::regions::asked(from, us);
-                        crate::askwhy::asked(from, to, us);
-                    }
-                    let copied =
-                        self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                    if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                        if spans.len() >= 8192 {
-                            spans.clear();
+            let watched_copied = with_watch_buffer(&WATCH_SCRATCH, |written| {
+                with_watch_buffer(&MARKS_SCRATCH, |marks| {
+
+                    // Known guarded view spans go straight to guards without touching GetWriteWatch.
+                    if mode == WATCHED_GUARDED {
+                        if let Some(now) = crate::watch::writes_guarded_marked_into(
+                            from,
+                            to,
+                            skip.then_some(&mut *marks),
+                            written,
+                        ) {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let us = asking.elapsed().as_micros() as u64;
+                                crate::regions::asked(from, us);
+                                crate::askwhy::asked(from, to, us);
+                            }
+                            let copied = self.copy_stale(
+                                from,
+                                to,
+                                now,
+                                written,
+                                &[],
+                                skip.then_some(marks.as_slice()),
+                            );
+                            if let Some(ep) =
+                                crate::watch::clean_guarded_or_journal(from, to, now, None)
+                            {
+                                let mut spans =
+                                    self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                                if spans.len() >= 8192 {
+                                    spans.clear();
+                                }
+                                spans.insert((from, to), (true, now, ep));
+                            }
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                use crate::copystat::{C, add};
+                                add(C::Checked, (to - from) as u64);
+                                add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                            }
+                            return Some(copied);
                         }
-                        spans.insert((from, to), (true, now, ep));
+                        marks.clear();
                     }
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        use crate::copystat::{C, add};
-                        add(C::Checked, (to - from) as u64);
-                        add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                    }
-                    return copied;
-                }
-                marks.clear();
-            }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
-                self.watched.store(1, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    crate::watch::observe(from, to);
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
-                }
-                let subs = if written.is_empty() {
-                    Vec::new()
-                } else {
-                    crate::watch::subpages(from, to)
-                };
-                let copied = self.copy_stale(
-                    from,
-                    to,
-                    now,
-                    &written,
-                    &subs,
-                    skip.then_some(marks.as_slice()),
-                );
-                if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
+                    if let Some(now) = crate::watch::writes_marked_into(
+                        from,
+                        to,
+                        false,
+                        skip.then_some(&mut *marks),
+                        written,
+                    ) {
+                        self.watched.store(1, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            crate::watch::observe(from, to);
+                            let us = asking.elapsed().as_micros() as u64;
+                            crate::regions::asked(from, us);
+                            crate::askwhy::asked(from, to, us);
+                        }
+                        let subs = if written.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::watch::subpages(from, to)
+                        };
+                        let copied = self.copy_stale(
+                            from,
+                            to,
+                            now,
+                            written,
+                            &subs,
+                            skip.then_some(marks.as_slice()),
+                        );
+                        if let Some(ep) =
+                            crate::watch::clean_ahead_or_journal(from, to, now, None)
+                        {
+                            let mut spans =
+                                self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                            if spans.len() >= 8192 {
+                                spans.clear();
+                            }
+                            spans.insert((from, to), (false, now, ep));
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                        }
+                        return Some(copied);
                     }
-                    spans.insert((from, to), (false, now, ep));
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
-                return copied;
-            }
 
-            marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-            {
-                self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
-                #[cfg(feature = "diagnostics")]
-                {
-                    let us = asking.elapsed().as_micros() as u64;
-                    crate::regions::asked(from, us);
-                    crate::askwhy::asked(from, to, us);
-                }
-                let copied =
-                    self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
-                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                    if spans.len() >= 8192 {
-                        spans.clear();
+                    marks.clear();
+                    if let Some(now) = crate::watch::writes_guarded_marked_into(
+                        from,
+                        to,
+                        skip.then_some(&mut *marks),
+                        written,
+                    ) {
+                        self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let us = asking.elapsed().as_micros() as u64;
+                            crate::regions::asked(from, us);
+                            crate::askwhy::asked(from, to, us);
+                        }
+                        let copied = self.copy_stale(
+                            from,
+                            to,
+                            now,
+                            written,
+                            &[],
+                            skip.then_some(marks.as_slice()),
+                        );
+                        if let Some(ep) =
+                            crate::watch::clean_guarded_or_journal(from, to, now, None)
+                        {
+                            let mut spans =
+                                self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                            if spans.len() >= 8192 {
+                                spans.clear();
+                            }
+                            spans.insert((from, to), (true, now, ep));
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            use crate::copystat::{C, add};
+                            add(C::Checked, (to - from) as u64);
+                            add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                        }
+                        return Some(copied);
                     }
-                    spans.insert((from, to), (true, now, ep));
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    use crate::copystat::{C, add};
-                    add(C::Checked, (to - from) as u64);
-                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
-                }
+                    None
+                })
+            });
+            if let Some(copied) = watched_copied {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
@@ -3756,7 +3871,7 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy —
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
     /// never the sub-ranges a taken buffer holds (issue #266): the title no
     /// longer keeps the GPU's bytes there, so copying them would put stale
     /// bytes over the copy (and `card_changed` would then send them up).
@@ -6237,17 +6352,18 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
+    let Ok(buffers) = BUFFERS.try_read() else {
+        return "; title memory copies unavailable (buffers)".into();
+    };
+    let mut all: Vec<_> = buffers.values()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
-    all.extend(
-        LOOSE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    drop(buffers);
+    let Ok(loose) = LOOSE.try_read() else {
+        return "; title memory copies unavailable (loose)".into();
+    };
+    all.extend(loose.values().map(|s| (s.gpu, s.start, s.len)));
+    drop(loose);
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {
@@ -6269,6 +6385,15 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod idle_sweep_tests {
     use super::*;
+
+    #[test]
+    fn fault_lookup_skips_either_busy_shadow_table() {
+        let busy = BUFFERS.write().unwrap();
+        assert!(near(1).contains("unavailable (buffers)"));
+        drop(busy);
+        let _busy = LOOSE.write().unwrap();
+        assert!(near(1).contains("unavailable (loose)"));
+    }
 
     #[test]
     fn empty_sweep_still_refreshes_the_ram_gate_without_a_lock() {
